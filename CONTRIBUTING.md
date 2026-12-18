@@ -17,6 +17,13 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 cargo test --locked --manifest-path clients/Cargo.toml
 ```
 
+## CI Policy (On-Demand, One PR at a Time)
+To avoid burning GitHub Actions minutes during rebases and WIP commits:
+- **CI does not run automatically** on pushes or normal PR commits.
+- When a PR is rebased and selected to land, apply the **`ready-to-land`** label.
+- Jobs run **strictly one at a time** across the repo (`concurrency: ci-land`) and sequentially inside the workflow (cheap Ubuntu lint/schema/security checks first, Windows Python/Rust/MSI last).
+- CodeQL and Scorecard are manual (`workflow_dispatch`) only; Dependabot is disabled.
+
 ## Rules
 1. **Tests stay offline.** No network calls, no live desktop injection outside opt-in `FREEFALL_WINDOWS_E2E=1` tests.
 2. **Dry-run stays the default.** Every action goes through the safety gate and kill switch (`Esc` twice).

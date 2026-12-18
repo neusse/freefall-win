@@ -1,22 +1,15 @@
-# CodeQL on every pull request, every push to main and weekly, for every
-# language here that CodeQL reads: Python, Rust and the workflows themselves.
-# Required checks: codeql-python, codeql-rust, codeql-actions.
+# CodeQL (manual on-demand only to save CI minutes).
 name: CodeQL
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-manual
+  cancel-in-progress: false
 
 jobs:
   analyze:
@@ -24,10 +17,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
-      contents: read          # read the code
-      security-events: write  # upload results to code scanning
+      contents: read
+      security-events: write
     strategy:
-      fail-fast: false
+      fail-fast: true
+      max-parallel: 1
       matrix:
         include:
           - { language: python, os: ubuntu-latest, build-mode: none }
