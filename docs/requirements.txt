@@ -1,0 +1,5 @@
+# Documentation build dependencies for Sphinx (freefall-win).
+# Install alongside the package:
+#   pip install -e . -r docs/requirements.txt
+sphinx>=8.0,<9.0
+sphinx-rtd-theme>=2.0.0

@@ -36,6 +36,8 @@ cargo test --locked --manifest-path clients/Cargo.toml
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ```
 
+**Documentation:** [https://neusse.github.io/freefall-win/](https://neusse.github.io/freefall-win/)
+
 See [clients/windows/README.md](clients/windows/README.md) for detailed Windows client architecture, modes, and MSI packaging notes, and check the [GitHub Issues](https://github.com/neusse/freefall-win/issues) for the active Windows roadmap.
 
 ## Safety Model
