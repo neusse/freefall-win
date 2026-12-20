@@ -55,12 +55,17 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
-    KeyDown { escape: bool },
+    KeyDown {
+        escape: bool,
+    },
     KeyUp,
     MouseDown,
     MouseUp,
     MouseMove,
     Scroll,
+    /// OS low-level input hooks exited or failed unexpectedly (#49): stop the
+    /// session fail-safe with an accurate reason rather than faking Esc twice.
+    HooksLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,6 +99,10 @@ impl InputArbiter {
         }
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
+        if matches!(e.kind, UserEventKind::HooksLost) {
+            self.kill.trigger("input hooks lost");
+            return Decision::KillAll;
+        }
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
@@ -121,7 +130,7 @@ impl InputArbiter {
                     Decision::Ignore
                 }
             }
-            UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
+            UserEventKind::KeyUp | UserEventKind::MouseUp | UserEventKind::HooksLost => Decision::Ignore,
         }
     }
 }

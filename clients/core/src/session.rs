@@ -199,6 +199,11 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    /// Why the session stopped (e.g. `"Esc pressed twice"` or `"input hooks lost"`).
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.arbiter.kill.reason()
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);

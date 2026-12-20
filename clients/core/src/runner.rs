@@ -291,7 +291,8 @@ pub fn run_with_output(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        let why = c.stop_reason().unwrap_or("Esc pressed twice");
+        output(format!("stopped: {why}"));
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));

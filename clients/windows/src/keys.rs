@@ -342,6 +342,17 @@ fn buttons(b: Button) -> (u32, u32) {
 /// see it and the arbiter ignores the agent's own input.
 pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
 
+/// Refuse Drive input when the foreground window belongs to an elevated
+/// (Administrator / higher-integrity) process while this client is not
+/// elevated (#49): Windows UIPI blocks both `SendInput` and low-level `Esc`
+/// hooks for elevated foreground windows.
+pub fn check_drive_foreground(
+    self_elev: crate::winlist::Elevation,
+    fg_elev: crate::winlist::Elevation,
+) -> Result<(), String> {
+    crate::winlist::check_elevation(self_elev, fg_elev, "foreground window")
+}
+
 /// Drive mode never starts while the user holds Shift, Ctrl, Alt or Win:
 /// plain agent input would combine with it into another shortcut.
 /// `is_down` answers GetAsyncKeyState's high bit for a virtual key, which
@@ -1617,5 +1628,19 @@ mod tests {
                 .collect();
             assert_eq!(bg_wheel, vec![expected_bg], "background {cmd}");
         }
+    }
+
+    #[test]
+    fn drive_foreground_uipi_guard_blocks_elevated_window_and_aborts_typing() {
+        use crate::winlist::Elevation;
+
+        for blocked in [Elevation::Elevated, Elevation::AccessDenied] {
+            let err = check_drive_foreground(Elevation::Standard, blocked).unwrap_err();
+            assert!(err.contains("UIPI"), "{blocked:?}: {err}");
+            assert!(err.contains("Administrator"), "{blocked:?}: {err}");
+        }
+        assert!(check_drive_foreground(Elevation::Standard, Elevation::Standard).is_ok());
+        assert!(check_drive_foreground(Elevation::Elevated, Elevation::Elevated).is_ok());
+        assert!(check_drive_foreground(Elevation::Elevated, Elevation::Standard).is_ok());
     }
 }
