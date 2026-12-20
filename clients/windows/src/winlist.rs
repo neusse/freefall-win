@@ -252,6 +252,16 @@ pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> V
         .collect()
 }
 
+/// Topmost on-screen window of `binding` containing global point `(x, y)`,
+/// ignoring covering windows from other apps so occluded Background targets
+/// remain clickable (#35). `windows` is topmost-first (EnumWindows order).
+pub fn window_at_point(windows: &[(isize, WindowInfo)], binding: TargetBinding, x: f64, y: f64) -> Option<isize> {
+    windows.iter().find_map(|(h, w)| {
+        let [rx, ry, rw, rh] = w.rect;
+        (w.owner == binding && w.on_screen && x >= rx && y >= ry && x < rx + rw && y < ry + rh).then_some(*h)
+    })
+}
+
 /// The first non-null window of `candidates` (focus, caret, active), else
 /// `fallback` (the target's topmost window). Background keys go there.
 pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
@@ -825,6 +835,57 @@ mod tests {
         };
         assert_eq!(find_target(&list, "powershell", &image).unwrap(), shell);
         assert_eq!(find_target(&list, "PowerShell.exe", &image).unwrap(), shell);
+    }
+
+    #[test]
+    fn window_at_point_hits_occluded_target_and_picks_topmost_target_window() {
+        let foreign = TargetBinding {
+            pid: 99,
+            start_time: 99,
+        };
+        let target = TargetBinding {
+            pid: 10,
+            start_time: 10,
+        };
+        let windows = vec![
+            (
+                100,
+                WindowInfo {
+                    owner: foreign,
+                    rect: [0.0, 0.0, 1000.0, 1000.0],
+                    on_screen: true,
+                },
+            ),
+            (
+                101,
+                WindowInfo {
+                    owner: target,
+                    rect: [100.0, 100.0, 500.0, 400.0],
+                    on_screen: false,
+                },
+            ),
+            (
+                102,
+                WindowInfo {
+                    owner: target,
+                    rect: [150.0, 150.0, 200.0, 150.0],
+                    on_screen: true,
+                },
+            ),
+            (
+                103,
+                WindowInfo {
+                    owner: target,
+                    rect: [100.0, 100.0, 500.0, 400.0],
+                    on_screen: true,
+                },
+            ),
+        ];
+        assert_eq!(window_at_point(&windows, target, 200.0, 200.0), Some(102));
+        assert_eq!(window_at_point(&windows, target, 120.0, 120.0), Some(103));
+        assert_eq!(window_at_point(&windows, target, 50.0, 50.0), None);
+        assert_eq!(window_at_point(&windows, target, 600.0, 200.0), None);
+        assert_eq!(window_at_point(&windows, target, 200.0, 500.0), None);
     }
 }
 
