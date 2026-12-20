@@ -221,19 +221,124 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
-/// Why Windows.Graphics.Capture cannot start, or None when it can (public
-/// #1266, from public #1013). `session`: this process's Windows session id;
-/// `supported`: what `GraphicsCaptureSession::IsSupported` returned. The
-/// check's own error is kept: it used to read as "not supported", which on
-/// Windows 11 sent people looking at their Windows version. Session 0 (an
-/// SSH or service logon) has no desktop to capture.
-pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>) -> Option<String> {
+/// Which D3D11 driver adapter backed capture initialization (#21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3dAdapter {
+    Hardware,
+    Warp,
+}
+
+impl D3dAdapter {
+    pub fn label(self) -> &'static str {
+        match self {
+            D3dAdapter::Hardware => "hardware",
+            D3dAdapter::Warp => "WARP",
+        }
+    }
+}
+
+/// Try hardware D3D11 first, falling back to software WARP when no hardware
+/// adapter is available (VMs, headless or remote graphics environments) (#21).
+pub fn try_with_warp<T>(
+    hardware: impl FnOnce() -> Result<T, String>,
+    warp: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, D3dAdapter), String> {
+    match hardware() {
+        Ok(device) => Ok((device, D3dAdapter::Hardware)),
+        Err(hw_err) => match warp() {
+            Ok(device) => Ok((device, D3dAdapter::Warp)),
+            Err(warp_err) => Err(format!(
+                "capture: D3D11 device: hardware failed ({hw_err}); WARP fallback failed ({warp_err})"
+            )),
+        },
+    }
+}
+
+/// Windows privacy consent status for programmatic screen capture (#21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyConsent {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+/// Evaluate Windows programmatic screen capture privacy registry values.
+/// Any explicit denial (policy `LetAppsGraphicsCaptureProgrammatic == 2`, or
+/// `"Deny"` on HKLM, HKCU, or HKCU\NonPackaged ConsentStore) fails closed as
+/// `Denied`. Missing keys stay `Unknown` so older Windows builds are never
+/// falsely rejected.
+pub fn privacy_consent(
+    policy_dword: Option<u32>,
+    hklm_value: Option<&str>,
+    hkcu_value: Option<&str>,
+    hkcu_nonpackaged_value: Option<&str>,
+) -> PrivacyConsent {
+    if policy_dword == Some(2) {
+        return PrivacyConsent::Denied;
+    }
+    let values = [hklm_value, hkcu_value, hkcu_nonpackaged_value];
+    if values.iter().flatten().any(|v| v.trim().eq_ignore_ascii_case("deny")) {
+        return PrivacyConsent::Denied;
+    }
+    if policy_dword == Some(1) || values.iter().flatten().any(|v| v.trim().eq_ignore_ascii_case("allow")) {
+        return PrivacyConsent::Allowed;
+    }
+    PrivacyConsent::Unknown
+}
+
+const E_ACCESSDENIED_HEX: &str = "0x80070005";
+
+/// Whether a formatted WinRT error carries `E_ACCESSDENIED` (`0x80070005`),
+/// independent of the Windows display language.
+pub fn is_access_denied_error(detail: &str) -> bool {
+    detail.to_ascii_lowercase().contains(E_ACCESSDENIED_HEX)
+}
+
+/// Format a WinRT capture API error while preserving the localized WinRT text
+/// and hex HRESULT, adding an actionable privacy/policy hint for `0x80070005`.
+pub fn explain_winrt_capture_error(what: &str, detail: &str) -> String {
+    if is_access_denied_error(detail) {
+        format!(
+            "capture: {what}: Windows denied screen capture access ({detail}). \
+             Check Windows Settings -> Privacy & security -> Screenshot borders / \
+             programmatic screen capture (and any organization policy blocking capture)"
+        )
+    } else {
+        format!("capture: {what}: {detail}")
+    }
+}
+
+/// Shared session + OS privacy preflight for Windows capture backends (#21, #22).
+/// Returns `Some(reason)` when capture must fail closed (Session 0 or explicit
+/// Windows privacy consent denial), or `None` when session/privacy checks pass.
+pub fn session_and_privacy_unavailable(session: Option<u32>, consent: PrivacyConsent) -> Option<String> {
     if session == Some(0) {
         return Some(
             "capture: this process runs in Windows session 0 (an SSH or service logon), which has no desktop \
              to capture. Run freefall-windows from a signed-in desktop session, or use --fake"
                 .into(),
         );
+    }
+    if consent == PrivacyConsent::Denied {
+        return Some(
+            "capture: Windows privacy settings or policy explicitly deny programmatic screen capture. \
+             Allow programmatic screen capture in Windows Settings -> Privacy & security (or check \
+             organization AppPrivacy policy), then try again"
+                .into(),
+        );
+    }
+    None
+}
+
+/// Full preflight for Windows.Graphics.Capture: Session 0, Windows privacy
+/// consent, and `GraphicsCaptureSession::IsSupported` (#21).
+pub fn capture_preflight(
+    session: Option<u32>,
+    consent: PrivacyConsent,
+    supported: Result<bool, String>,
+) -> Option<String> {
+    if let Some(why) = session_and_privacy_unavailable(session, consent) {
+        return Some(why);
     }
     match supported {
         Ok(true) => None,
@@ -244,11 +349,22 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
              off. Run freefall-windows from the signed-in desktop of this PC, or use --fake to check the rest"
                 .into(),
         ),
+        Err(e) if is_access_denied_error(&e) => Some(format!(
+            "capture: Windows denied screen capture access during the Windows.Graphics.Capture check: {e}. \
+             Allow programmatic screen capture in Windows Settings -> Privacy & security (or check organization \
+             policy), and include this line if you report it"
+        )),
         Err(e) => Some(format!(
             "capture: the Windows.Graphics.Capture check failed: {e}. Run freefall-windows from the signed-in \
              desktop of this PC, and include this line if you report it"
         )),
     }
+}
+
+/// Why Windows.Graphics.Capture cannot start, or None when it can (public
+/// #1266, from public #1013).
+pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>) -> Option<String> {
+    capture_preflight(session, PrivacyConsent::Unknown, supported)
 }
 
 #[cfg(test)]
@@ -278,6 +394,98 @@ mod tests {
         );
         // A session id that cannot be read does not count as session 0.
         assert!(capture_unavailable(None, Ok(false)).unwrap().contains("not available"));
+    }
+
+    #[test]
+    fn warp_fallback_triggers_only_when_hardware_fails() {
+        let mut warp_called = false;
+        let (v, adapter) = try_with_warp(
+            || Ok::<_, String>(42),
+            || {
+                warp_called = true;
+                Ok(99)
+            },
+        )
+        .unwrap();
+        assert_eq!((v, adapter, warp_called), (42, D3dAdapter::Hardware, false));
+        assert_eq!(adapter.label(), "hardware");
+
+        let (v, adapter) =
+            try_with_warp(|| Err::<i32, _>("DXGI_ERROR_UNSUPPORTED (0x887a0004)".into()), || Ok(7)).unwrap();
+        assert_eq!((v, adapter), (7, D3dAdapter::Warp));
+        assert_eq!(adapter.label(), "WARP");
+
+        let err = try_with_warp(
+            || Err::<i32, _>("hw-fail (0x887a0004)".into()),
+            || Err("warp-fail (0x8007000e)".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("hw-fail (0x887a0004)"), "{err}");
+        assert!(err.contains("warp-fail (0x8007000e)"), "{err}");
+    }
+
+    #[test]
+    fn privacy_consent_fails_closed_on_any_explicit_denial() {
+        assert_eq!(privacy_consent(None, None, None, None), PrivacyConsent::Unknown);
+        assert_eq!(
+            privacy_consent(None, Some("Allow"), Some("Allow"), None),
+            PrivacyConsent::Allowed
+        );
+        assert_eq!(privacy_consent(Some(1), None, None, None), PrivacyConsent::Allowed);
+        // Any explicit Deny (policy, HKLM, HKCU, or NonPackaged) overrides Allow.
+        assert_eq!(
+            privacy_consent(Some(2), Some("Allow"), Some("Allow"), Some("Allow")),
+            PrivacyConsent::Denied
+        );
+        assert_eq!(
+            privacy_consent(None, Some("Deny"), Some("Allow"), None),
+            PrivacyConsent::Denied
+        );
+        assert_eq!(
+            privacy_consent(None, Some("Allow"), Some("deny"), None),
+            PrivacyConsent::Denied
+        );
+        assert_eq!(
+            privacy_consent(None, Some("Allow"), Some("Allow"), Some(" DENY ")),
+            PrivacyConsent::Denied
+        );
+    }
+
+    #[test]
+    fn capture_preflight_reports_session_zero_privacy_denial_and_localized_hresults() {
+        // Session 0 takes precedence even over privacy denial.
+        let s0 = capture_preflight(Some(0), PrivacyConsent::Denied, Ok(true)).unwrap();
+        assert!(s0.contains("session 0"), "{s0}");
+
+        // Explicit OS privacy denial fails closed even if IsSupported() would return true.
+        let denied = capture_preflight(Some(1), PrivacyConsent::Denied, Ok(true)).unwrap();
+        assert!(denied.contains("privacy"), "{denied}");
+        assert!(denied.contains("Privacy & security"), "{denied}");
+
+        // Localized German WinRT E_ACCESSDENIED keeps original text AND hex HRESULT.
+        let localized = capture_preflight(
+            Some(1),
+            PrivacyConsent::Allowed,
+            Err("Zugriff verweigert (0x80070005)".into()),
+        )
+        .unwrap();
+        assert!(localized.contains("Zugriff verweigert"), "{localized}");
+        assert!(localized.contains("0x80070005"), "{localized}");
+        assert!(localized.contains("Privacy & security"), "{localized}");
+
+        // Runtime capture call error also preserves localized text + uppercase/lowercase HRESULT.
+        let runtime = explain_winrt_capture_error("monitor item", "Accès refusé (0x80070005)");
+        assert!(
+            runtime.contains("Accès refusé") && runtime.contains("0x80070005"),
+            "{runtime}"
+        );
+        assert!(runtime.contains("Privacy & security"), "{runtime}");
+
+        let other = explain_winrt_capture_error("monitor item", "Invalid handle (0x80070006)");
+        assert_eq!(other, "capture: monitor item: Invalid handle (0x80070006)");
+
+        assert_eq!(capture_preflight(Some(1), PrivacyConsent::Allowed, Ok(true)), None);
+        assert_eq!(capture_preflight(Some(1), PrivacyConsent::Unknown, Ok(true)), None);
     }
 
     #[test]

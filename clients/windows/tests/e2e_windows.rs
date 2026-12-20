@@ -555,6 +555,38 @@ fn grown_window_is_captured_without_clipping() {
     );
 }
 
+/// Regression (#21): `freefall-windows --check-capture` verifies WGC/D3D11
+/// locally without starting a brain or hooks, exiting 0 alone and 2 with other flags.
+#[test]
+fn check_capture_cli_exits_zero_alone_and_two_with_other_flags() {
+    if !enabled() {
+        return;
+    }
+    let ok = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .arg("--check-capture")
+        .output()
+        .expect("run freefall-windows --check-capture");
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert_eq!(ok.status.code(), Some(0), "stdout={stdout:?} stderr={stderr:?}");
+    assert!(
+        stdout.contains("capture ok:") && stdout.contains("D3D11"),
+        "unexpected stdout: {stdout:?}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr:?}");
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--check-capture", "--fake"])
+        .output()
+        .expect("run freefall-windows --check-capture --fake");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("cannot be combined"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
