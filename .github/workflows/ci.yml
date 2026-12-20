@@ -115,27 +115,9 @@ jobs:
       - name: pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only)
         run: make ci-deps
 
-  dependency-review:
-    name: dependency-review
-    needs: audit
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: New dependencies with a high or critical advisory, or a license outside the list, fail
-        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
-        with:
-          fail-on-severity: high
-          allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
-          comment-summary-in-pr: never
-
   python-windows:
     name: python-windows
-    needs: [audit, dependency-review]
-    if: ${{ !failure() && !cancelled() && needs.audit.result == 'success' }}
+    needs: audit
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
