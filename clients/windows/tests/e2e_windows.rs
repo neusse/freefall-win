@@ -374,6 +374,187 @@ fn win_init_tolerates_repeat_and_existing_sta_apartment() {
     .unwrap();
 }
 
+/// Decode a JPEG byte slice to `(width, height, packed 24-bit BGR)` via WIC.
+fn decode_jpeg_bgr24(jpeg: &[u8]) -> (u32, u32, Vec<u8>) {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    // SAFETY: COM is initialized on this thread by win::init(); all pointers are valid for the call.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+        let stream = factory.CreateStream().unwrap();
+        stream.InitializeFromMemory(jpeg).unwrap();
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .unwrap();
+        let frame = decoder.GetFrame(0).unwrap();
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).unwrap();
+        let converter = factory.CreateFormatConverter().unwrap();
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat24bppBGR,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .unwrap();
+        let stride = (w * 3).div_ceil(4) * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut buf).unwrap();
+        let mut packed = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            let row = &buf[y * stride as usize..y * stride as usize + (w * 3) as usize];
+            packed.extend_from_slice(row);
+        }
+        (w, h, packed)
+    }
+}
+
+/// Regression (#20): growing a captured window in Private mode beyond its
+/// initial WGC frame pool size must immediately recreate the pool and return
+/// an unclipped frame at the full new dimensions rather than black padding.
+#[test]
+fn grown_window_is_captured_without_clipping() {
+    if !enabled() {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    let mut b = win::backends(Some(target), true).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let (hwnd, orig_rect) = win::probe::windows()
+        .into_iter()
+        .find(|(_, w)| w.owner.pid == target.pid)
+        .map(|(h, w)| (win::probe::hwnd(h), w.rect))
+        .expect("fixture window");
+    let plan1 = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    let f1 = b.capture.grab(1, &plan1).unwrap();
+    assert!(f1.width > 0 && f1.height > 0);
+
+    // Grow the fixture window well past its initial frame pool in both axes.
+    let target_w = orig_rect[2].round() as i32 + 260;
+    let target_h = orig_rect[3].round() as i32 + 180;
+    // SAFETY: resizing our own fixture window on the desktop.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            orig_rect[0].round() as i32,
+            orig_rect[1].round() as i32,
+            target_w,
+            target_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    // Wait for DWM to produce a frame at the new size into the existing pool.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let windows2 = b.capture.windows();
+    let grown_rect = windows2
+        .iter()
+        .find(|w| w.owner.pid == target.pid)
+        .expect("grown fixture window")
+        .rect;
+    assert!(
+        grown_rect[2] > orig_rect[2] + 100.0 && grown_rect[3] > orig_rect[3] + 100.0,
+        "fixture did not grow: orig={orig_rect:?} grown={grown_rect:?}"
+    );
+
+    let plan2 = privacy::plan_capture(&scope, bounds, &windows2).unwrap();
+    let f2 = b.capture.grab(1, &plan2).unwrap();
+    assert!(
+        f2.width > f1.width && f2.height > f1.height,
+        "grown frame should be larger than initial: f1={}x{} f2={}x{}",
+        f1.width,
+        f1.height,
+        f2.width,
+        f2.height
+    );
+
+    let (w, h, bgr) = decode_jpeg_bgr24(&f2.jpeg);
+    assert_eq!((w, h), (f2.width, f2.height));
+    let px_at_global = |gx: f64, gy: f64| -> [u8; 3] {
+        let fx = ((gx - plan2.region[0]) * w as f64 / plan2.region[2]).floor() as u32;
+        let fy = ((gy - plan2.region[1]) * h as f64 / plan2.region[3]).floor() as u32;
+        let i = ((fy * w + fx) * 3) as usize;
+        [bgr[i], bgr[i + 1], bgr[i + 2]]
+    };
+    let orig_pt = px_at_global(orig_rect[0] + orig_rect[2] * 0.7, orig_rect[1] + orig_rect[3] * 0.8);
+    let right_x = orig_rect[0] + orig_rect[2] + (grown_rect[2] - orig_rect[2]) * 0.5;
+    let bottom_y = orig_rect[1] + orig_rect[3] + (grown_rect[3] - orig_rect[3]) * 0.5;
+    let right_grown = px_at_global(right_x, orig_rect[1] + orig_rect[3] * 0.5);
+    let bottom_grown = px_at_global(orig_rect[0] + orig_rect[2] * 0.5, bottom_y);
+    let corner_grown = px_at_global(right_x, bottom_y);
+    assert!(
+        orig_pt.iter().any(|&c| c > 100),
+        "original window area should be painted: {orig_pt:?}"
+    );
+    assert!(
+        right_grown.iter().any(|&c| c > 100),
+        "grown right strip was clipped to black: {right_grown:?} (orig={orig_pt:?})"
+    );
+    assert!(
+        bottom_grown.iter().any(|&c| c > 100),
+        "grown bottom strip was clipped to black: {bottom_grown:?} (orig={orig_pt:?})"
+    );
+    assert!(
+        corner_grown.iter().any(|&c| c > 100),
+        "grown corner was clipped to black: {corner_grown:?} (orig={orig_pt:?})"
+    );
+
+    // Shrinking back down must continue to capture cleanly without failing pool recreation.
+    // SAFETY: resizing our own fixture window back to its initial size.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            orig_rect[0].round() as i32,
+            orig_rect[1].round() as i32,
+            orig_rect[2].round() as i32,
+            orig_rect[3].round() as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let windows3 = b.capture.windows();
+    let plan3 = privacy::plan_capture(&scope, bounds, &windows3).unwrap();
+    let f3 = b.capture.grab(1, &plan3).unwrap();
+    assert!(
+        f3.width < f2.width && f3.height < f2.height,
+        "shrunk frame should be smaller than grown: f2={}x{} f3={}x{}",
+        f2.width,
+        f2.height,
+        f3.width,
+        f3.height
+    );
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
