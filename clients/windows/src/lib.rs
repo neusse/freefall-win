@@ -42,15 +42,46 @@ pub const CLIENT_NAME: &str = concat!(
     env!("CARGO_PKG_VERSION_MINOR")
 );
 
+/// Capture backend selected for a Windows run (#22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureBackend {
+    /// Windows.Graphics.Capture (default; draws Windows' yellow capture border).
+    #[default]
+    Wgc,
+    /// Opt-in full-screen GDI BitBlt fallback for display drivers that cannot run WGC.
+    /// Never allowed in Private mode; still obeys Session 0 and Windows privacy consent.
+    Gdi,
+}
+
+impl CaptureBackend {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wgc" => Some(Self::Wgc),
+            "gdi" => Some(Self::Gdi),
+            _ => None,
+        }
+    }
+}
+
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
+    disclosure_for(a, CaptureBackend::Wgc)
+}
+
+/// Shown before the first frame, reflecting whether WGC's yellow border or the
+/// opt-in GDI fallback is active (#22).
+pub fn disclosure_for(a: &Args, capture: CaptureBackend) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let indicator = match capture {
+        CaptureBackend::Wgc => "Windows draws a yellow border around what is shared.",
+        CaptureBackend::Gdi => "GDI fallback capture is active (no Windows yellow border is drawn).",
+    };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
+         {indicator} Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
@@ -64,7 +95,10 @@ pub enum Command {
     /// OS privacy consent, WGC support, and D3D11/WARP without starting a
     /// brain, capturing any frame, or installing hooks (#21).
     CheckCapture,
-    Run(Args),
+    Run {
+        args: Args,
+        capture: CaptureBackend,
+    },
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command, String> {
@@ -74,13 +108,32 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         }
         return Ok(Command::CheckCapture);
     }
-    runner::parse_args(args).map(Command::Run).map_err(|e| {
+    let mut capture = CaptureBackend::Wgc;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--capture" {
+            let val = it.next().ok_or("--capture needs a value (wgc or gdi)")?;
+            capture = CaptureBackend::parse(val).ok_or("capture backend is wgc or gdi")?;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let parsed = runner::parse_args(&rest).map_err(|e| {
         if e == runner::USAGE {
-            format!("{e}\n       --check-capture")
+            format!("{e} [--capture wgc|gdi]\n       --check-capture")
         } else {
             e
         }
-    })
+    })?;
+    if capture == CaptureBackend::Gdi && parsed.private.is_some() {
+        return Err(
+            "--capture gdi only supports full-screen capture; Private mode (--private) requires \
+             per-window Windows.Graphics.Capture (--capture wgc)"
+                .into(),
+        );
+    }
+    Ok(Command::Run { args: parsed, capture })
 }
 
 pub fn run_check_capture(
@@ -121,11 +174,11 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let a = match cmd {
+    let (a, capture) = match cmd {
         Command::CheckCapture => {
             return run_check_capture(check_capture_local, |l| println!("{l}"), |l| eprintln!("{l}"));
         }
-        Command::Run(a) => a,
+        Command::Run { args, capture } => (args, capture),
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
@@ -134,14 +187,14 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        run_real(&a, print)
+        run_real(&a, capture, print)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, capture: CaptureBackend, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -167,7 +220,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, capture, owner_token, print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -190,10 +243,19 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(
+    a: &Args,
+    capture: CaptureBackend,
+    owner_token: Option<String>,
+    output: impl FnMut(String),
+) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends_with_capture(
+        target,
+        a.mode == freefall_client_core::protocol::Mode::Background,
+        capture,
+    )?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -201,14 +263,14 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(Gate::terminal(a.yes).sharing(disclosure_for(a, capture))),
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, _capture: CaptureBackend, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -256,9 +318,66 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), CaptureBackend::Wgc, None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
+        );
+    }
+
+    #[test]
+    fn capture_flag_defaults_to_wgc_accepts_gdi_and_rejects_invalid_or_private() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        match parse_command(&s(&["--fake"])).unwrap() {
+            Command::Run { capture, .. } => assert_eq!(capture, CaptureBackend::Wgc),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_command(&s(&["--capture", "wgc", "--private", "notepad"])).unwrap() {
+            Command::Run { capture, args } => {
+                assert_eq!(capture, CaptureBackend::Wgc);
+                assert_eq!(args.private.as_deref(), Some("notepad"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_command(&s(&["--capture", "gdi"])).unwrap() {
+            Command::Run { capture, args } => {
+                assert_eq!(capture, CaptureBackend::Gdi);
+                assert_eq!(args.private, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            parse_command(&s(&["--capture"]))
+                .unwrap_err()
+                .contains("--capture needs a value")
+        );
+        assert!(
+            parse_command(&s(&["--capture", "dxgi"]))
+                .unwrap_err()
+                .contains("wgc or gdi")
+        );
+        let priv_err = parse_command(&s(&["--capture", "gdi", "--private", "notepad"])).unwrap_err();
+        assert!(
+            priv_err.contains("--capture gdi") && priv_err.contains("Private mode"),
+            "{priv_err}"
+        );
+        assert!(
+            parse_command(&s(&["--check-capture", "--capture", "gdi"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        let usage = parse_command(&s(&["--help"])).unwrap_err();
+        assert!(usage.contains("--capture wgc|gdi"), "{usage}");
+    }
+
+    #[test]
+    fn disclosure_reflects_wgc_border_vs_gdi_fallback() {
+        let full = runner::parse_args(&["--fake".to_string()]).unwrap();
+        let wgc = disclosure_for(&full, CaptureBackend::Wgc);
+        assert!(wgc.contains("yellow border around what is shared"), "{wgc}");
+        let gdi = disclosure_for(&full, CaptureBackend::Gdi);
+        assert!(
+            gdi.contains("GDI fallback") && gdi.contains("no Windows yellow border"),
+            "{gdi}"
         );
     }
 
