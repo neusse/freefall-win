@@ -790,19 +790,33 @@ mod tests {
         // The largest distance a 16-bit wheel delta carries (819 lines), and past it.
         assert_eq!(wheel("scroll 10 10 0 32760"), [(MOUSEEVENTF_WHEEL, -32_760)]);
         assert!(records(&planned("scroll 10 10 0 32800"), screen).is_err());
-        // Background mode posts the same deltas.
+        // Background mode posts the same deltas (preceded by WM_MOUSEMOVE).
         assert_eq!(
             messages(&planned("scroll 10 10 0 360")).unwrap(),
-            [Msg::Wheel {
-                msg: WM_MOUSEWHEEL,
-                x: 10.5,
-                y: 10.5,
-                delta: -360
-            }]
+            [
+                Msg::Mouse {
+                    msg: crate::background::WM_MOUSEMOVE,
+                    x: 10.5,
+                    y: 10.5,
+                    wparam: 0
+                },
+                Msg::Wheel {
+                    msg: WM_MOUSEWHEEL,
+                    x: 10.5,
+                    y: 10.5,
+                    delta: -360
+                },
+            ]
         );
         assert_eq!(
             messages(&planned("scroll 10 10 80 -120")).unwrap(),
             [
+                Msg::Mouse {
+                    msg: crate::background::WM_MOUSEMOVE,
+                    x: 10.5,
+                    y: 10.5,
+                    wparam: 0
+                },
                 Msg::Wheel {
                     msg: WM_MOUSEWHEEL,
                     x: 10.5,

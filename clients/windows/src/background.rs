@@ -17,12 +17,16 @@ use crate::keys::{self, Vk};
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_RBUTTONDBLCLK: u32 = 0x0206;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MBUTTONDBLCLK: u32 = 0x0209;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const MK_LBUTTON: usize = 0x0001;
@@ -41,11 +45,11 @@ pub enum Msg {
     Sleep { ms: u64 },
 }
 
-fn button_msgs(b: Button) -> (u32, u32, usize) {
+fn button_msgs(b: Button) -> (u32, u32, u32, usize) {
     match b {
-        Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-        Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON),
+        Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON),
+        Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
     }
 }
 
@@ -70,17 +74,35 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
+    let mut last_up: Option<(Button, f64, f64)> = None;
     for e in events {
         match e {
-            PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
+            PlannedEvent::MouseMove { x, y } => {
+                if at != Some((*x, *y)) {
+                    last_up = None;
+                }
+                at = Some((*x, *y));
+                out.push(Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: *x,
+                    y: *y,
+                    wparam: buttons,
+                });
+            }
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
                 let (x, y) = at.ok_or("bad_command: no point for the click")?;
-                let (down, up, mk) = button_msgs(*button);
+                let (down, up, dblclk, mk) = button_msgs(*button);
                 let msg = if matches!(e, PlannedEvent::MouseDown { .. }) {
                     buttons |= mk;
-                    down
+                    if last_up == Some((*button, x, y)) {
+                        last_up = None;
+                        dblclk
+                    } else {
+                        down
+                    }
                 } else {
                     buttons &= !mk;
+                    last_up = Some((*button, x, y));
                     up
                 };
                 out.push(Msg::Mouse {
@@ -166,6 +188,64 @@ pub fn point_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
 }
 
+fn up_msg_for_down(msg: u32) -> Option<u32> {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Some(WM_LBUTTONUP),
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => Some(WM_RBUTTONUP),
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Some(WM_MBUTTONUP),
+        _ => None,
+    }
+}
+
+/// Pre-validate every pointer coordinate in `msgs` before posting the first
+/// message so an off-target drag end never leaves a partial `WM_LBUTTONDOWN`,
+/// and post matching button-up cleanup if a mid-batch post fails (#36).
+pub fn dispatch_messages<H: Copy + Default>(
+    msgs: &[Msg],
+    resolve_point: &mut dyn FnMut(f64, f64) -> Result<H, String>,
+    post_msg: &mut dyn FnMut(H, &Msg) -> Result<(), String>,
+    sleep: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let mut targets: Vec<H> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        match *m {
+            Msg::Mouse { x, y, .. } | Msg::Wheel { x, y, .. } => targets.push(resolve_point(x, y)?),
+            Msg::Key { .. } | Msg::Char { .. } | Msg::Sleep { .. } => targets.push(H::default()),
+        }
+    }
+    let mut held_buttons: Vec<(u32, H, f64, f64)> = Vec::new();
+    for (m, h) in msgs.iter().zip(targets) {
+        if let Msg::Sleep { ms } = *m {
+            sleep(ms);
+            continue;
+        }
+        if let Err(e) = post_msg(h, m) {
+            for (up_msg, btn_h, x, y) in held_buttons.drain(..).rev() {
+                let _ = post_msg(
+                    btn_h,
+                    &Msg::Mouse {
+                        msg: up_msg,
+                        x,
+                        y,
+                        wparam: 0,
+                    },
+                );
+            }
+            return Err(e);
+        }
+        if let Msg::Mouse { msg, x, y, .. } = *m {
+            if let Some(up) = up_msg_for_down(msg) {
+                if !held_buttons.iter().any(|(u, _, _, _)| *u == up) {
+                    held_buttons.push((up, h, x, y));
+                }
+            } else if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                held_buttons.retain(|(u, _, _, _)| *u != msg);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +260,12 @@ mod tests {
         assert_eq!(
             messages(&ev).unwrap(),
             vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 120.5,
+                    y: 40.5,
+                    wparam: 0
+                },
                 Msg::Mouse {
                     msg: WM_LBUTTONDOWN,
                     x: 120.5,
@@ -240,6 +326,12 @@ mod tests {
         assert_eq!(
             messages(&ev).unwrap(),
             vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 1.0,
+                    y: 2.0,
+                    wparam: 0
+                },
                 Msg::Wheel {
                     msg: WM_MOUSEWHEEL,
                     x: 1.0,
@@ -302,6 +394,176 @@ mod tests {
                 key(WM_KEYUP, keys::VK_TAB),
                 Msg::Char { unit: b'c' as u16 },
             ]
+        );
+    }
+
+    #[test]
+    fn moves_and_drags_emit_wm_mousemove_with_button_mask() {
+        let standalone = messages(&[PlannedEvent::MouseMove { x: 10.5, y: 20.5 }]).unwrap();
+        assert_eq!(
+            standalone,
+            vec![Msg::Mouse {
+                msg: WM_MOUSEMOVE,
+                x: 10.5,
+                y: 20.5,
+                wparam: 0,
+            }]
+        );
+
+        let drag = messages(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ])
+        .unwrap();
+        assert_eq!(
+            drag,
+            vec![
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 10.0,
+                    y: 20.0,
+                    wparam: 0,
+                },
+                Msg::Mouse {
+                    msg: WM_LBUTTONDOWN,
+                    x: 10.0,
+                    y: 20.0,
+                    wparam: MK_LBUTTON,
+                },
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: MK_LBUTTON,
+                },
+                Msg::Mouse {
+                    msg: WM_LBUTTONUP,
+                    x: 50.0,
+                    y: 60.0,
+                    wparam: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn double_click_emits_dblclk_on_second_down() {
+        let dbl = messages(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ])
+        .unwrap();
+        assert_eq!(
+            dbl.iter()
+                .map(|m| match m {
+                    Msg::Mouse { msg, .. } => *msg,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                WM_MOUSEMOVE,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_LBUTTONDBLCLK,
+                WM_LBUTTONUP,
+            ]
+        );
+
+        // Moving to a different point between clicks resets double-click tracking.
+        let two_separate = messages(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+            PlannedEvent::MouseMove { x: 80.0, y: 90.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ])
+        .unwrap();
+        assert_eq!(
+            two_separate
+                .iter()
+                .map(|m| match m {
+                    Msg::Mouse { msg, .. } => *msg,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                WM_MOUSEMOVE,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_MOUSEMOVE,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_prevalidates_all_points_and_releases_held_button_on_mid_batch_error() {
+        // Case A: drag ending off-target must refuse before posting a single message.
+        let drag_off = messages(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 999.0, y: 999.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ])
+        .unwrap();
+        let mut posted: Vec<(isize, u32)> = Vec::new();
+        let res = dispatch_messages(
+            &drag_off,
+            &mut |x, y| {
+                if x < 100.0 && y < 100.0 {
+                    Ok(1isize)
+                } else {
+                    Err("off_target_window".into())
+                }
+            },
+            &mut |h, m| {
+                if let Msg::Mouse { msg, .. } = *m {
+                    posted.push((h, msg));
+                }
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(res.unwrap_err(), "off_target_window");
+        assert!(posted.is_empty(), "partial drag posted before failing: {posted:?}");
+
+        // Case B: mid-batch post failure while Left is down must post WM_LBUTTONUP cleanup.
+        let drag_ok = messages(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 50.0, y: 60.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ])
+        .unwrap();
+        let mut posted: Vec<(isize, u32)> = Vec::new();
+        let mut count = 0usize;
+        let res = dispatch_messages(
+            &drag_ok,
+            &mut |_, _| Ok(7isize),
+            &mut |h, m| {
+                if let Msg::Mouse { msg, .. } = *m {
+                    count += 1;
+                    if count == 3 {
+                        return Err("input: post: failed".into());
+                    }
+                    posted.push((h, msg));
+                }
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert!(res.unwrap_err().contains("failed"));
+        assert_eq!(
+            posted,
+            vec![(7, WM_MOUSEMOVE), (7, WM_LBUTTONDOWN), (7, WM_LBUTTONUP)],
+            "cleanup WM_LBUTTONUP must be posted after mid-drag failure"
         );
     }
 }
