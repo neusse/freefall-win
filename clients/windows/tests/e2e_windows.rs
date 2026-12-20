@@ -323,6 +323,8 @@ fn full_screen_capture_sends_the_primary_display() {
     eprintln!("capture e2e: frame {}x{}", f.width, f.height);
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
+    let ts = f.captured_at.expect("WGC frame carries acquisition timestamp");
+    assert!(ts <= Instant::now());
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
 }
 

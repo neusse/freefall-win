@@ -115,6 +115,40 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
 }
 
 #[test]
+fn buffered_frame_before_click_is_never_reported_as_captured_after_click() {
+    // Regression (#23): if WGC buffered a frame before an action was posted,
+    // FrameMeta.captured must report that earlier acquisition time rather than
+    // stamping the later grab() call, so the brain never mistakes a stale
+    // pre-click frame for post-click screen evidence.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+
+    std::thread::sleep(Duration::from_millis(5));
+    let buffered_before_click = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(5));
+
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    let at = r[0]["at"].as_f64().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    // Next grab returns the frame that was actually acquired before the click.
+    *h.next_captured_at.borrow_mut() = Some(buffered_before_click);
+    assert!(c.capture_once().unwrap());
+    let ts = brain.expect("media")["ts"].as_f64().unwrap();
+    let captured = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
+    assert!(
+        captured < at && captured <= ts,
+        "stale buffered frame must report captured ({captured}) < click at ({at}) <= ts ({ts})"
+    );
+}
+
+#[test]
 fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());

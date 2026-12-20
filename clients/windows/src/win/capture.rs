@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC,
     HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -281,14 +282,29 @@ impl D3d {
     }
 }
 
+fn wgc_frame_instant(system_relative_100ns: i64) -> Instant {
+    let now = Instant::now();
+    let (mut qpc_now, mut qpc_freq) = (0i64, 0i64);
+    // SAFETY: valid out pointers for QPC reads.
+    let ok =
+        unsafe { QueryPerformanceCounter(&mut qpc_now).is_ok() && QueryPerformanceFrequency(&mut qpc_freq).is_ok() };
+    if ok {
+        frame::qpc_time_to_instant(now, qpc_now, qpc_freq, system_relative_100ns).unwrap_or(now)
+    } else {
+        now
+    }
+}
+
 /// One open capture: an item (monitor or window), its frame pool and session,
-/// and the last frame (Windows only sends a frame when something changed).
+/// and the last frame plus its acquisition instant (Windows only sends a frame
+/// when something changed; reusing the last frame preserves its earlier
+/// acquisition time, #23).
 struct Stream {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
-    last: Option<Bgra>,
+    last: Option<(Bgra, Instant)>,
 }
 
 impl Stream {
@@ -322,12 +338,13 @@ impl Stream {
         Ok(())
     }
 
-    /// The newest frame: drain what Windows queued, keep the last, read it
-    /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one. When the captured window grows past the current frame
+    /// The newest frame and its acquisition instant: drain what Windows queued,
+    /// keep the last, read it back. Waits for the first frame; later, an
+    /// unchanged screen reuses the previous frame and its original earlier
+    /// timestamp (#23). When the captured window grows past the current frame
     /// pool, drops the clipped frame, reopens the pool/session at the new
     /// dimensions, and waits for an unclipped frame (#20).
-    fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
+    fn latest(&mut self, d3d: &D3d) -> Result<(&Bgra, Instant), String> {
         let mut waiting = self.last.is_none();
         let mut deadline = Instant::now() + if waiting { FIRST_FRAME_WAIT } else { Duration::ZERO };
         let mut resize_deadline: Option<Instant> = None;
@@ -361,6 +378,10 @@ impl Stream {
                             }
                         }
                         resize => {
+                            let acquired = f
+                                .SystemRelativeTime()
+                                .map(|t| wgc_frame_instant(t.Duration))
+                                .unwrap_or_else(|_| Instant::now());
                             let surface = f.Surface().map_err(err("surface"))?;
                             let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
                             // SAFETY: the surface wraps a D3D11 texture on our device.
@@ -375,7 +396,7 @@ impl Stream {
                                     .map_err(err("recreate"))?;
                                 self.size = content;
                             }
-                            self.last = Some(img?);
+                            self.last = Some((img?, acquired));
                             waiting = false;
                         }
                     }
@@ -388,6 +409,7 @@ impl Stream {
         }
         self.last
             .as_ref()
+            .map(|(img, ts)| (img, *ts))
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 }
@@ -515,7 +537,7 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
-    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+    fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, Instant, [i32; 4]), String> {
         self.refresh_layout();
         let m = *self
             .monitors
@@ -529,11 +551,11 @@ impl WinCapture {
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
-        Ok((img, m.rect))
+        let (img, acquired) = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        Ok((img, acquired, m.rect))
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
+    fn window_image(&mut self, hwnd: isize) -> Result<(&Bgra, Instant), String> {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
@@ -544,13 +566,14 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(&self, img: Bgra, owner: Option<TargetBinding>, captured_at: Option<Instant>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,
+            captured_at,
         })
     }
 }
@@ -602,9 +625,9 @@ impl Capture for WinCapture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, rect) = self.monitor_stream(display)?;
+            let (img, acquired, rect) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return self.encode(img, None);
+            return self.encode(img, None, Some(acquired));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -630,9 +653,10 @@ impl Capture for WinCapture {
         // Close streams of windows that are gone; the monitor streams stay.
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
+        let mut images: Vec<(Bgra, Instant, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+            let (img, acquired) = self.window_image(hwnd)?;
+            let img = img.clone();
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
@@ -641,21 +665,22 @@ impl Capture for WinCapture {
                 self.streams.remove(&hwnd);
                 continue;
             }
-            images.push((img, rect, part));
+            images.push((img, acquired, rect, part));
         }
         if images.is_empty() {
             return Err("capture: no window of the target app on screen".into());
         }
+        let oldest = frame::oldest_timestamp(images.iter().map(|(_, ts, _, _)| *ts));
         let layers: Vec<Layer> = images
             .iter()
-            .map(|(image, rect, part)| Layer {
+            .map(|(image, _, rect, part)| Layer {
                 image,
                 origin: [rect[0], rect[1]],
                 keep: *part,
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+        self.encode(img, Some(target), oldest)
     }
 }
 
@@ -852,6 +877,7 @@ impl Capture for GdiCapture {
             .monitors
             .get(display.wrapping_sub(1) as usize)
             .ok_or("capture: unknown display")?;
+        let captured_at = Instant::now();
         let raw = gdi_grab_rect(m.rect)?;
         let cropped = frame::crop(&raw, [m.rect[0] as f64, m.rect[1] as f64], plan.region)?;
         let fitted = frame::fit(cropped, frame::MAX_EDGE);
@@ -860,6 +886,7 @@ impl Capture for GdiCapture {
             width: fitted.width,
             height: fitted.height,
             owner: None,
+            captured_at: Some(captured_at),
         })
     }
 }

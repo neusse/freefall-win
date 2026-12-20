@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
@@ -21,6 +22,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Optional explicit acquisition instant reported by `grab()` (#23).
+    pub next_captured_at: Rc<RefCell<Option<Instant>>>,
 }
 
 impl FakeCapture {
@@ -36,6 +39,7 @@ impl FakeCapture {
             windows: Vec::new(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            next_captured_at: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -71,6 +75,7 @@ impl Capture for FakeCapture {
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
+            captured_at: *self.next_captured_at.borrow(),
         })
     }
 }
@@ -177,6 +182,7 @@ impl ProcessProbe for FakeProbe {
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
+    pub next_captured_at: Rc<RefCell<Option<Instant>>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -205,6 +211,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        next_captured_at: capture.next_captured_at.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),

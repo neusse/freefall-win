@@ -1,6 +1,8 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Instant;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -14,6 +16,11 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// Monotonic instant when the pixels were actually acquired by the OS
+    /// compositor (e.g. WGC `SystemRelativeTime`). `None` falls back to when
+    /// `grab()` started. For reused frames, preserves the earlier acquisition
+    /// time; for multi-window composites, uses the oldest contributing layer (#23).
+    pub captured_at: Option<Instant>,
 }
 
 pub trait Capture {
