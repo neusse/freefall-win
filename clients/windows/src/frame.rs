@@ -3,6 +3,8 @@
 //! the target's own window captures on black, nothing else), downscaling,
 //! and the 24-bit BGR rows the JPEG encoder takes.
 
+use std::time::{Duration, Instant};
+
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgra {
@@ -32,6 +34,25 @@ pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
 /// minimized or being resized; such a frame is skipped.
 pub fn has_pixels(width: i32, height: i32) -> bool {
     width > 0 && height > 0
+}
+
+/// Map a WGC QPC-based `SystemRelativeTime` (100-ns ticks) onto `Instant`
+/// using a paired `(now_instant, qpc_now, qpc_freq)` reading (#23).
+/// Clamps minor future clock skew to `now_instant`; returns `None` when
+/// `qpc_freq <= 0` or the inputs are negative.
+pub fn qpc_time_to_instant(now_instant: Instant, qpc_now: i64, qpc_freq: i64, frame_100ns: i64) -> Option<Instant> {
+    if qpc_freq <= 0 || qpc_now < 0 || frame_100ns < 0 {
+        return None;
+    }
+    let now_100ns = (qpc_now as i128) * 10_000_000 / (qpc_freq as i128);
+    let age_100ns = (now_100ns - frame_100ns as i128).max(0);
+    let age_ns = u64::try_from(age_100ns.saturating_mul(100)).unwrap_or(u64::MAX);
+    now_instant.checked_sub(Duration::from_nanos(age_ns))
+}
+
+/// Oldest acquisition timestamp across Private-mode composite layers (#23).
+pub fn oldest_timestamp(timestamps: impl IntoIterator<Item = Instant>) -> Option<Instant> {
+    timestamps.into_iter().min()
 }
 
 /// How an incoming WGC frame's content size compares to the current frame pool.
@@ -537,6 +558,35 @@ mod tests {
         assert_eq!(img.data, [10, 20, 30, 255, 40, 50, 60, 255]);
         assert!(Bgra::from_gdi_bgra(2, 1, vec![0; 4]).is_err());
         assert!(Bgra::from_gdi_bgra(0, 1, vec![]).is_err());
+    }
+
+    #[test]
+    fn qpc_time_maps_onto_instant_and_oldest_layer_wins() {
+        let base = Instant::now();
+        let now = base + Duration::from_secs(10);
+        // 10 MHz QPC at t = 50.0s, frame acquired 250ms earlier (49.75s).
+        let mapped = qpc_time_to_instant(now, 500_000_000, 10_000_000, 497_500_000).unwrap();
+        assert_eq!(now.duration_since(mapped), Duration::from_millis(250));
+
+        // Non-10MHz QPC (e.g. 24 MHz): t = 100.0s (2_400_000_000), frame at 99.5s (995_000_000 * 100ns).
+        let mapped24 = qpc_time_to_instant(now, 2_400_000_000, 24_000_000, 995_000_000).unwrap();
+        assert_eq!(now.duration_since(mapped24), Duration::from_millis(500));
+
+        // Slight future skew clamps to `now` instead of panicking or overflowing.
+        let future = qpc_time_to_instant(now, 500_000_000, 10_000_000, 500_000_500).unwrap();
+        assert_eq!(future, now);
+
+        // Invalid inputs return None cleanly.
+        assert_eq!(qpc_time_to_instant(now, 500, 0, 400), None);
+        assert_eq!(qpc_time_to_instant(now, -1, 10_000_000, 400), None);
+        assert_eq!(qpc_time_to_instant(now, 500, 10_000_000, -1), None);
+
+        // Private composite reports the oldest contributing layer's timestamp.
+        let t1 = base + Duration::from_millis(100);
+        let t2 = base + Duration::from_millis(50);
+        let t3 = base + Duration::from_millis(200);
+        assert_eq!(oldest_timestamp([t1, t2, t3]), Some(t2));
+        assert_eq!(oldest_timestamp([]), None);
     }
 
     #[test]

@@ -308,9 +308,10 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
-        let captured = self.now();
+        // Fallback acquisition time when a backend does not report its own
+        // compositor timestamp: commands run in this same loop, so every input
+        // acknowledged so far was posted before this instant.
+        let grab_started = Instant::now();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -320,8 +321,15 @@ impl<T: Transport> Client<T> {
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
+        let send_ts = self.now();
+        let captured = frame
+            .captured_at
+            .unwrap_or(grab_started)
+            .checked_duration_since(self.started)
+            .map_or(0.0, |d| d.as_secs_f64())
+            .min(send_ts);
         self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+            .send_binary(media::encode(MediaKind::ScreenFrame, send_ts, seq, &frame.jpeg))?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
