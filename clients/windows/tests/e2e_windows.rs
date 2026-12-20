@@ -629,6 +629,57 @@ fn gdi_full_screen_capture_produces_valid_jpeg_and_refuses_private_mode() {
     );
 }
 
+/// Regression (#26): `--list-displays` prints local displays without starting
+/// a brain or hooks (exit 0 alone, exit 2 combined), and `--display` rejects
+/// 0, `--private`, and out-of-range indices before starting a brain.
+#[test]
+fn list_displays_and_display_selection_cli() {
+    if !enabled() {
+        return;
+    }
+    let list = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .arg("--list-displays")
+        .output()
+        .expect("run freefall-windows --list-displays");
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    let stderr = String::from_utf8_lossy(&list.stderr);
+    assert_eq!(list.status.code(), Some(0), "stdout={stdout:?} stderr={stderr:?}");
+    assert!(
+        stdout.contains("1:") && stdout.contains("(primary)"),
+        "unexpected --list-displays output: {stdout:?}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr:?}");
+
+    let bad_combo = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--list-displays", "--fake"])
+        .output()
+        .expect("run --list-displays --fake");
+    assert_eq!(bad_combo.status.code(), Some(2));
+
+    let bad_zero = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--display", "0"])
+        .output()
+        .expect("run --display 0");
+    assert_eq!(bad_zero.status.code(), Some(2));
+
+    let bad_private = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--display", "2", "--private", "notepad"])
+        .output()
+        .expect("run --display 2 --private notepad");
+    assert_eq!(bad_private.status.code(), Some(2));
+
+    let oob = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--display", "99", "--text", "hi"])
+        .output()
+        .expect("run --display 99");
+    assert_eq!(oob.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&oob.stderr).contains("display 99 not found"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&oob.stderr)
+    );
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {

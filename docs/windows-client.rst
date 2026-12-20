@@ -18,11 +18,27 @@ CLI Reference
 
    freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                     [--mode dry-run|background|guide] [--private APP]
-                    [--seconds N] [--yes]
+                    [--display N] [--capture wgc|gdi] [--seconds N] [--yes]
+   freefall-windows --check-capture
+   freefall-windows --list-displays
    freefall-windows --fake ...
 
 - **Default mode:** ``dry-run`` (plans actions without posting OS input).
 - **Default scope:** Full screen (primary monitor, display 1).
+- **``--display N``:** Selects 1-based full-screen monitor ``N`` (pinned by
+  ``HMONITOR`` across live display rearrangements). Rejected if ``0``, out of
+  range, or combined with ``--private``.
+- **``--list-displays``:** Prints connected monitors locally (index,
+  resolution, physical origin, and ``(primary)`` marker) without starting a
+  brain, capturing frames, or installing input hooks. Runs standalone.
+- **``--check-capture``:** Checks session, Windows privacy consent, WGC
+  support, and D3D11 (hardware or WARP) locally without starting a brain,
+  capturing frames, or installing input hooks. Runs standalone.
+- **``--capture wgc|gdi``:** Selects the capture backend. ``wgc`` (Windows
+  Graphics Capture, with Windows' yellow border) is the default. ``gdi`` is an
+  opt-in full-screen fallback for display drivers without WGC; it refuses
+  ``--private``, Session 0, and Windows privacy consent denial, and discloses
+  that no yellow border is drawn.
 - **``--private APP``:** Binds the session to the topmost visible instance of
   ``APP`` (identified by PID + process creation time). Fails closed if the
   target exits or its PID is reused.
@@ -77,7 +93,9 @@ Windows Backend Stack
      - ``clients/windows/src/winlist.rs``
    * - Full-screen & Private capture
      - ``Windows.Graphics.Capture`` (monitor or per-window composited on
-       black), D3D11 staging readback, WIC JPEG (long edge capped at 1920 px)
+       black) with D3D11 hardware/WARP staging readback, QPC frame timestamps,
+       opt-in full-screen GDI fallback (``--capture gdi``), WIC JPEG (long
+       edge capped at 1920 px)
      - ``clients/windows/src/win/capture.rs``, ``frame.rs``, ``win/jpeg.rs``
    * - Accessibility
      - ``IUIAutomation`` (``ElementFromHandleBuildCache`` on target windows)
@@ -107,10 +125,15 @@ DPI & Multi-Monitor Model
 
 The client declares **Per-Monitor DPI Awareness v2**, so coordinates are
 physical pixels and every monitor reports scale ``1``. Full-screen capture
-targets display 1; ``--private APP`` selects the monitor showing the largest
-portion of the target's topmost visible window. Dynamic monitor rearrangement
-and explicit display selection are tracked in `issue #3
-<https://github.com/neusse/freefall-win/issues/3>`__.
+targets display 1 by default or the monitor selected with ``--display N``
+(inspect available displays with ``--list-displays``); ``--private APP``
+selects the monitor showing the largest portion of the target's topmost
+visible window. Both ``--private`` and ``--display N`` pin their monitor by
+``HMONITOR`` so adding or removing other monitors never shifts capture onto a
+different display, and frames whose monitor changed mid-grab are discarded.
+Temporary disconnects log ``UnknownDisplay`` and resume once the monitor
+returns, while pointer actions against a moved display are refused with
+``stale_target``.
 
 
 +++++++++++++++++++++++++

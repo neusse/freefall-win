@@ -46,6 +46,13 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
     )
 }
 
+/// Enumerate connected displays locally (DPI-aware physical pixels) without
+/// starting a brain, capturing frames, or installing input hooks (#26).
+pub fn list_displays() -> Result<Vec<freefall_client_core::protocol::DisplayInfo>, String> {
+    init()?;
+    capture::list_displays()
+}
+
 /// Check Windows session, privacy consent, WGC support, and D3D11/WARP
 /// availability locally without starting a brain, capturing any frame, or
 /// installing input hooks (#21).
@@ -67,9 +74,20 @@ pub fn backends_with_capture(
     background: bool,
     capture: crate::CaptureBackend,
 ) -> Result<Backends, String> {
+    backends_with_display(target, background, capture, None)
+}
+
+/// Like [`backends_with_capture`], optionally pinning full-screen capture to an
+/// explicit 1-based display index by `HMONITOR` (#26).
+pub fn backends_with_display(
+    target: Option<TargetBinding>,
+    background: bool,
+    capture: crate::CaptureBackend,
+    display: Option<u32>,
+) -> Result<Backends, String> {
     let capture: Box<dyn freefall_client_core::backend::Capture> = match capture {
-        crate::CaptureBackend::Wgc => Box::new(capture::WinCapture::new(target)?),
-        crate::CaptureBackend::Gdi => Box::new(capture::GdiCapture::new(target)?),
+        crate::CaptureBackend::Wgc => Box::new(capture::WinCapture::new_with_display(target, display)?),
+        crate::CaptureBackend::Gdi => Box::new(capture::GdiCapture::new_with_display(target, display)?),
     };
     Ok(Backends {
         capture,

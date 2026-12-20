@@ -497,6 +497,12 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
 }
 
+/// Enumerate connected displays locally without starting capture (#26).
+pub fn list_displays() -> Result<Vec<DisplayInfo>, String> {
+    let monitors = monitors_checked().ok_or("capture: no monitor")?;
+    Ok(display_infos(&monitors))
+}
+
 /// Verify session, Windows privacy consent, WGC support, displays, D3D11
 /// (hardware or WARP), and WIC JPEG locally without capturing any frame (#21).
 pub fn check_capture() -> Result<String, String> {
@@ -521,6 +527,10 @@ pub fn check_capture() -> Result<String, String> {
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        Self::new_with_display(target, None)
+    }
+
+    pub fn new_with_display(target: Option<TargetBinding>, display: Option<u32>) -> Result<WinCapture, String> {
         pin_capture_dll()?;
         let session = read_session_id();
         let consent = read_privacy_consent();
@@ -530,8 +540,8 @@ impl WinCapture {
         }
         let monitors = monitors_checked().ok_or("capture: no monitor")?;
         let mut layout = winlist::MonitorLayout::new(monitors);
-        // Pin Private mode to its startup monitor HMONITOR so adding/removing
-        // another monitor can never shift Private capture onto a different display (#25).
+        // Pin Private mode to its startup monitor HMONITOR (#25), or pin an
+        // explicitly chosen full-screen --display N to its HMONITOR (#26).
         if let Some(binding) = target {
             let infos = display_infos(layout.monitors());
             let pin_id = match infos.as_slice() {
@@ -544,6 +554,9 @@ impl WinCapture {
             if let Some(id) = pin_id {
                 layout.pin_display(id);
             }
+        } else if let Some(id) = display {
+            crate::validate_display_index(id, layout.monitors().len())?;
+            layout.pin_display(id);
         }
         let (d3d, _adapter) = D3d::new()?;
         Ok(WinCapture {
@@ -837,15 +850,24 @@ fn gdi_grab_rect(rect: [i32; 4]) -> Result<Bgra, String> {
 
 impl GdiCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<GdiCapture, String> {
+        Self::new_with_display(target, None)
+    }
+
+    pub fn new_with_display(target: Option<TargetBinding>, display: Option<u32>) -> Result<GdiCapture, String> {
         let session = read_session_id();
         let consent = read_privacy_consent();
         if let Some(why) = frame::gdi_capture_unavailable(session, consent, target.is_some()) {
             return Err(why);
         }
         let monitors = monitors_checked().ok_or("capture: no monitor")?;
+        let mut layout = winlist::MonitorLayout::new(monitors);
+        if let Some(id) = display {
+            crate::validate_display_index(id, layout.monitors().len())?;
+            layout.pin_display(id);
+        }
         Ok(GdiCapture {
             jpeg: Jpeg::new()?,
-            layout: winlist::MonitorLayout::new(monitors),
+            layout,
         })
     }
 

@@ -33,6 +33,7 @@ pub mod win;
 
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
+use freefall_client_core::protocol::DisplayInfo;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
 pub const CLIENT_NAME: &str = concat!(
@@ -73,7 +74,7 @@ pub fn disclosure(a: &Args) -> String {
 pub fn disclosure_for(a: &Args, capture: CaptureBackend) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display),
     };
     let indicator = match capture {
         CaptureBackend::Wgc => "Windows draws a yellow border around what is shared.",
@@ -95,10 +96,29 @@ pub enum Command {
     /// OS privacy consent, WGC support, and D3D11/WARP without starting a
     /// brain, capturing any frame, or installing hooks (#21).
     CheckCapture,
+    /// Standalone local monitor listing (`--list-displays`): prints connected
+    /// monitors without starting a brain, capturing frames, or installing hooks (#26).
+    ListDisplays,
     Run {
         args: Args,
         capture: CaptureBackend,
     },
+}
+
+/// Format connected monitors for `--list-displays`: 1-based index, resolution,
+/// physical origin, and `(primary)` marker for display 1 (#26).
+pub fn format_displays(displays: &[DisplayInfo]) -> Vec<String> {
+    displays
+        .iter()
+        .map(|d| {
+            let w = d.width_pt.round() as i64;
+            let h = d.height_pt.round() as i64;
+            let x = d.origin[0].round() as i64;
+            let y = d.origin[1].round() as i64;
+            let suffix = if d.id == 1 { " (primary)" } else { "" };
+            format!("{}: {w}x{h} at ({x}, {y}){suffix}", d.id)
+        })
+        .collect()
 }
 
 pub fn parse_command(args: &[String]) -> Result<Command, String> {
@@ -108,24 +128,47 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         }
         return Ok(Command::CheckCapture);
     }
+    if args.iter().any(|a| a == "--list-displays") {
+        if args.len() > 1 {
+            return Err("--list-displays runs alone and cannot be combined with other flags".into());
+        }
+        return Ok(Command::ListDisplays);
+    }
     let mut capture = CaptureBackend::Wgc;
+    let mut display: Option<u32> = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--capture" {
             let val = it.next().ok_or("--capture needs a value (wgc or gdi)")?;
             capture = CaptureBackend::parse(val).ok_or("capture backend is wgc or gdi")?;
+        } else if arg == "--display" {
+            let val = it.next().ok_or("--display needs a display number (1 or higher)")?;
+            let n: u32 = val.parse().map_err(|_| "--display must be a positive number")?;
+            if n == 0 {
+                return Err("--display must be 1 or higher (run --list-displays to see available displays)".into());
+            }
+            display = Some(n);
         } else {
             rest.push(arg.clone());
         }
     }
-    let parsed = runner::parse_args(&rest).map_err(|e| {
+    let mut parsed = runner::parse_args(&rest).map_err(|e| {
         if e == runner::USAGE {
-            format!("{e} [--capture wgc|gdi]\n       --check-capture")
+            format!("{e} [--display N] [--capture wgc|gdi]\n       --check-capture\n       --list-displays")
         } else {
             e
         }
     })?;
+    if let Some(n) = display {
+        if parsed.private.is_some() {
+            return Err(
+                "--display only applies to full-screen capture; --private automatically follows the target app's display"
+                    .into(),
+            );
+        }
+        parsed.display = n;
+    }
     if capture == CaptureBackend::Gdi && parsed.private.is_some() {
         return Err(
             "--capture gdi only supports full-screen capture; Private mode (--private) requires \
@@ -153,6 +196,25 @@ pub fn run_check_capture(
     }
 }
 
+pub fn run_list_displays(
+    list: impl FnOnce() -> Result<Vec<String>, String>,
+    mut out: impl FnMut(String),
+    mut err: impl FnMut(String),
+) -> i32 {
+    match list() {
+        Ok(lines) => {
+            for line in lines {
+                out(line);
+            }
+            0
+        }
+        Err(e) => {
+            err(format!("error: {e}"));
+            1
+        }
+    }
+}
+
 #[cfg(windows)]
 fn check_capture_local() -> Result<String, String> {
     win::check_capture()
@@ -163,8 +225,18 @@ fn check_capture_local() -> Result<String, String> {
     Err("--check-capture runs on Windows only".into())
 }
 
-/// The binary: `--check-capture` checks capture support locally; `--fake` runs
-/// the fake backends on any OS; otherwise the real Windows backends.
+#[cfg(windows)]
+fn list_displays_local() -> Result<Vec<String>, String> {
+    Ok(format_displays(&win::list_displays()?))
+}
+
+#[cfg(not(windows))]
+fn list_displays_local() -> Result<Vec<String>, String> {
+    Err("--list-displays runs on Windows only".into())
+}
+
+/// The binary: `--check-capture` and `--list-displays` run locally; `--fake`
+/// runs the fake backends on any OS; otherwise the real Windows backends.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_command(&args) {
@@ -177,6 +249,9 @@ pub fn main() -> i32 {
     let (a, capture) = match cmd {
         Command::CheckCapture => {
             return run_check_capture(check_capture_local, |l| println!("{l}"), |l| eprintln!("{l}"));
+        }
+        Command::ListDisplays => {
+            return run_list_displays(list_displays_local, |l| println!("{l}"), |l| eprintln!("{l}"));
         }
         Command::Run { args, capture } => (args, capture),
     };
@@ -192,9 +267,43 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
+/// Validate a requested 1-based `--display N` against the locally connected
+/// display count before starting the brain (#26).
+pub fn validate_display_index(display: u32, available: usize) -> Result<(), String> {
+    if display == 0 {
+        return Err("--display must be 1 or higher (run --list-displays to see available displays)".into());
+    }
+    if available == 0 {
+        return Err("capture: no display found".into());
+    }
+    if (display as usize) > available {
+        let s = if available == 1 { "" } else { "s" };
+        return Err(format!(
+            "display {display} not found ({available} display{s} connected; run --list-displays to see available displays)"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_local_display(display: u32) -> Result<(), String> {
+    let displays = win::list_displays()?;
+    validate_display_index(display, displays.len())
+}
+
+#[cfg(not(windows))]
+fn validate_local_display(_display: u32) -> Result<(), String> {
+    Ok(())
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, capture: CaptureBackend, print: impl FnMut(String)) -> Result<(), String> {
+    // Resolve explicit --display N before starting the brain so out-of-range
+    // indices fail immediately without spawning a brain (#26).
+    if a.private.is_none() && a.display > 1 {
+        validate_local_display(a.display)?;
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -251,10 +360,12 @@ fn real(
 ) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends_with_capture(
+    let pinned_display = a.private.is_none().then_some(a.display);
+    let backends = win::backends_with_display(
         target,
         a.mode == freefall_client_core::protocol::Mode::Background,
         capture,
+        pinned_display,
     )?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
@@ -421,5 +532,111 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert_eq!(err, ["error: capture: session 0"]);
+    }
+
+    #[test]
+    fn list_displays_parses_standalone_rejects_other_flags_and_formats_monitors() {
+        use freefall_client_core::protocol::DisplayInfo;
+
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(parse_command(&s(&["--list-displays"])), Ok(Command::ListDisplays));
+        assert!(
+            parse_command(&s(&["--list-displays", "--fake"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        assert!(
+            parse_command(&s(&["--list-displays", "--check-capture"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+
+        let formatted = format_displays(&[
+            DisplayInfo {
+                id: 1,
+                width_pt: 2560.0,
+                height_pt: 1440.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            },
+            DisplayInfo {
+                id: 2,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                scale: 1.0,
+                origin: [-1920.0, 120.0],
+            },
+        ]);
+        assert_eq!(
+            formatted,
+            vec![
+                "1: 2560x1440 at (0, 0) (primary)".to_string(),
+                "2: 1920x1080 at (-1920, 120)".to_string(),
+            ]
+        );
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_list_displays(|| Ok(formatted.clone()), |l| out.push(l), |l| err.push(l));
+        assert_eq!(code, 0);
+        assert_eq!(out, formatted);
+        assert!(err.is_empty());
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_list_displays(|| Err("capture: no monitor".into()), |l| out.push(l), |l| err.push(l));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, ["error: capture: no monitor"]);
+    }
+
+    #[test]
+    fn display_flag_parses_index_names_disclosure_and_rejects_zero_invalid_or_private() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        match parse_command(&s(&["--fake"])).unwrap() {
+            Command::Run { args, .. } => {
+                assert_eq!(args.display, 1);
+                assert!(disclosure_for(&args, CaptureBackend::Wgc).contains("full screen (display 1)"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_command(&s(&["--display", "2"])).unwrap() {
+            Command::Run { args, .. } => {
+                assert_eq!(args.display, 2);
+                let line = disclosure_for(&args, CaptureBackend::Wgc);
+                assert!(line.contains("full screen (display 2)"), "{line}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_command(&s(&["--display"])).unwrap_err().contains("--display"));
+        assert!(
+            parse_command(&s(&["--display", "0"]))
+                .unwrap_err()
+                .contains("1 or higher")
+        );
+        assert!(parse_command(&s(&["--display", "abc"])).unwrap_err().contains("number"));
+        let priv_err = parse_command(&s(&["--display", "2", "--private", "notepad"])).unwrap_err();
+        assert!(
+            priv_err.contains("--display") && priv_err.contains("--private"),
+            "{priv_err}"
+        );
+        let usage = parse_command(&s(&["--help"])).unwrap_err();
+        assert!(
+            usage.contains("--display N") && usage.contains("--list-displays"),
+            "{usage}"
+        );
+    }
+
+    #[test]
+    fn validate_display_index_rejects_missing_or_zero_displays() {
+        assert_eq!(validate_display_index(1, 2), Ok(()));
+        assert_eq!(validate_display_index(2, 2), Ok(()));
+        let oob = validate_display_index(3, 2).unwrap_err();
+        assert!(
+            oob.contains("display 3") && oob.contains("2") && oob.contains("--list-displays"),
+            "{oob}"
+        );
+        let none = validate_display_index(1, 0).unwrap_err();
+        assert!(none.contains("no display"), "{none}");
+        let zero = validate_display_index(0, 2).unwrap_err();
+        assert!(zero.contains("1 or higher"), "{zero}");
     }
 }
