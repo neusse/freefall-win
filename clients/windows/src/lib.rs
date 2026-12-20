@@ -296,14 +296,42 @@ fn validate_local_display(_display: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn resolve_local_private_target(name: &str) -> Result<freefall_client_core::privacy::TargetBinding, String> {
+    win::init()?;
+    win::find_target(name)
+}
+
+#[cfg(not(windows))]
+fn resolve_local_private_target(_name: &str) -> Result<freefall_client_core::privacy::TargetBinding, String> {
+    Err("the real Windows backends run on Windows only; use --fake here".into())
+}
+
+/// Validate local display and `--private TARGET` prerequisites before starting
+/// the bundled brain (#26, #40). Returns the bound target for `--private` runs
+/// with `--text`, or `None` for full-screen and bare connection-check runs.
+pub fn preflight_real_run(
+    a: &Args,
+    validate_display: impl FnOnce(u32) -> Result<(), String>,
+    find_target: impl FnOnce(&str) -> Result<freefall_client_core::privacy::TargetBinding, String>,
+) -> Result<Option<freefall_client_core::privacy::TargetBinding>, String> {
+    if a.private.is_none() && a.display > 1 {
+        validate_display(a.display)?;
+    }
+    if a.text.is_some()
+        && let Some(name) = a.private.as_deref()
+    {
+        return Ok(Some(find_target(name)?));
+    }
+    Ok(None)
+}
+
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
 fn run_real(a: &Args, capture: CaptureBackend, print: impl FnMut(String)) -> Result<(), String> {
-    // Resolve explicit --display N before starting the brain so out-of-range
-    // indices fail immediately without spawning a brain (#26).
-    if a.private.is_none() && a.display > 1 {
-        validate_local_display(a.display)?;
-    }
+    // Validate --display N and --private TARGET before starting the brain so
+    // invalid flags or missing/refused/elevated apps fail immediately (#26, #40).
+    let target = preflight_real_run(a, validate_local_display, resolve_local_private_target)?;
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -329,7 +357,7 @@ fn run_real(a: &Args, capture: CaptureBackend, print: impl FnMut(String)) -> Res
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, capture, owner_token, print)
+        real(a, capture, target, owner_token, print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -355,11 +383,15 @@ pub fn explain(error: String) -> String {
 fn real(
     a: &Args,
     capture: CaptureBackend,
+    target: Option<freefall_client_core::privacy::TargetBinding>,
     owner_token: Option<String>,
     output: impl FnMut(String),
 ) -> Result<(), String> {
     win::init()?;
-    let target = a.private.as_deref().map(win::find_target).transpose()?;
+    let target = match target {
+        Some(t) => Some(t),
+        None => a.private.as_deref().map(win::find_target).transpose()?,
+    };
     let pinned_display = a.private.is_none().then_some(a.display);
     let backends = win::backends_with_display(
         target,
@@ -381,7 +413,13 @@ fn real(
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, _capture: CaptureBackend, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(
+    a: &Args,
+    _capture: CaptureBackend,
+    _target: Option<freefall_client_core::privacy::TargetBinding>,
+    owner_token: Option<String>,
+    _: impl FnMut(String),
+) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -638,5 +676,41 @@ mod tests {
         assert!(none.contains("no display"), "{none}");
         let zero = validate_display_index(0, 2).unwrap_err();
         assert!(zero.contains("1 or higher"), "{zero}");
+    }
+
+    #[test]
+    fn preflight_real_run_validates_private_target_before_brain() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let Command::Run { args, .. } = parse_command(&s(&["--private", "MissingApp", "--text", "hi"])).unwrap() else {
+            panic!("expected Run");
+        };
+        let mut called_target = None;
+        let err = preflight_real_run(
+            &args,
+            |_| panic!("display validator should not run in --private mode"),
+            |name| {
+                called_target = Some(name.to_string());
+                Err(format!("no visible window of {name:?}"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(called_target.as_deref(), Some("MissingApp"));
+        assert!(err.contains("MissingApp"), "{err}");
+
+        let target = freefall_client_core::privacy::TargetBinding {
+            pid: 4242,
+            start_time: 99,
+        };
+        let resolved = preflight_real_run(&args, |_| Ok(()), |_| Ok(target)).unwrap();
+        assert_eq!(resolved, Some(target));
+
+        // Bare launch without --text skips target resolution (only checks brain connection).
+        let Command::Run { args: bare, .. } = parse_command(&s(&["--private", "MissingApp"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            preflight_real_run(&bare, |_| Ok(()), |_| panic!("bare launch must not bind target")).unwrap(),
+            None
+        );
     }
 }
