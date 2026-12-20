@@ -680,6 +680,129 @@ fn list_displays_and_display_selection_cli() {
     );
 }
 
+/// Regression (#35): Background clicks must reach a bound target window even
+/// when another foreground window covers it (never relying on WindowFromPoint).
+#[test]
+fn background_click_reaches_occluded_fixture_button() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_SHOWNA, ShowWindow, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        WindowFromPoint,
+    };
+    use windows::core::w;
+
+    struct Cover(HWND);
+    impl Drop for Cover {
+        fn drop(&mut self) {
+            // SAFETY: our own cover window created below.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    let mut b = win::backends(Some(target), true).unwrap();
+    let rect = win::probe::windows()
+        .into_iter()
+        .find(|(_, w)| w.owner.pid == target.pid)
+        .expect("fixture window")
+        .1
+        .rect;
+    // Locate the "Press me" button in physical screen coordinates via UIA.
+    let frame = [rect[2].round() as u32, rect[3].round() as u32];
+    let tree = b.ax.tree(target, rect, frame).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, frame);
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .unwrap_or_else(|| panic!("no Press me button in {table:?}"));
+    let btn_x = rect[0] + button.x as f64 + button.w as f64 / 2.0;
+    let btn_y = rect[1] + button.y as f64 + button.h as f64 / 2.0;
+
+    // Place an opaque foreign topmost window right on top of the fixture.
+    let cover = unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("STATIC"),
+            w!("Occluder"),
+            // SS_NOTIFY (0x0100) makes STATIC opaque to WM_NCHITTEST / WindowFromPoint.
+            WS_POPUP | WS_VISIBLE | WINDOW_STYLE(0x0100),
+            rect[0].round() as i32 - 20,
+            rect[1].round() as i32 - 20,
+            rect[2].round() as i32 + 40,
+            rect[3].round() as i32 + 40,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        Cover(hwnd)
+    };
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Confirm the button point is genuinely covered by our foreign window.
+    let top_at_pt = unsafe {
+        WindowFromPoint(POINT {
+            x: btn_x.floor() as i32,
+            y: btn_y.floor() as i32,
+        })
+    };
+    assert_eq!(
+        win::probe::pid_of(top_at_pt),
+        std::process::id(),
+        "cover window should occlude the fixture button"
+    );
+
+    let click = [
+        PlannedEvent::MouseMove { x: btn_x, y: btn_y },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    let via = b.input.post(&click, Mode::Background, Some(target)).unwrap();
+    assert_eq!(via, "pid-events");
+    let pressed = fx
+        .out
+        .recv_timeout(Duration::from_secs(3))
+        .expect("occluded fixture button saw no click");
+    assert_eq!(pressed, "pressed name=");
+
+    // A point outside the fixture (even inside the cover window) is still refused.
+    let outside = [
+        PlannedEvent::MouseMove {
+            x: rect[0] - 10.0,
+            y: rect[1] - 10.0,
+        },
+        PlannedEvent::MouseDown { button: Button::Left },
+        PlannedEvent::MouseUp { button: Button::Left },
+    ];
+    assert_eq!(
+        b.input.post(&outside, Mode::Background, Some(target)).unwrap_err(),
+        "off_target_window"
+    );
+    drop(cover);
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
