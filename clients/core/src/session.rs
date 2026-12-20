@@ -745,12 +745,13 @@ impl<T: Transport> Client<T> {
     /// Feed one user input event from the OS monitor. Esc twice stops the
     /// session for good; other user input NACKs what is in flight.
     ///
-    /// Takeover follows the macOS client: it applies while commands are in
-    /// flight or the agent holds a key or button, and not in background or
-    /// guide mode (the user keeps working elsewhere there). Esc twice applies
-    /// in every mode. Both let go of whatever the agent holds.
+    /// Takeover applies while commands are in flight or the agent holds a key
+    /// or button in Drive mode, and not in dry-run, background, or guide mode
+    /// (dry-run and guide post zero OS input; background leaves the user
+    /// working elsewhere). Esc twice applies in every mode. Both let go of
+    /// whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        let interrupts = !matches!(self.cfg.mode, Mode::DryRun | Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {

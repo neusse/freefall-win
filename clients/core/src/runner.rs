@@ -337,6 +337,8 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut seen_results = c.results.len();
+    let acting = matches!(c.cfg.mode, Mode::Background | Mode::Drive);
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -367,7 +369,9 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        let acted = acting && c.results.len() > seen_results;
+        seen_results = c.results.len();
+        if acted || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once()?;
             last_frame = elapsed();
         }
@@ -753,6 +757,64 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn refresh_immediately_after_acting_commands_while_task_is_pending() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let run_case = |mode: Mode| {
+            let (transport, mut brain) = mem_pair();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = mode;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            c.capture_once().unwrap();
+            let cmds =
+                json!({"cmds": [{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": mode.as_str()}]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 0.1, 2, &cmds))
+                .unwrap();
+            let done = json!({"task_id": 1, "state": "done", "title": "test"});
+            brain
+                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 0.2, 3, &done))
+                .unwrap();
+            // Clock stays well under the 1-second timer (100ms..300ms).
+            let budget = Duration::from_secs(5);
+            let mut clock = [100, 150, 200, 250, 300].into_iter().map(Duration::from_millis);
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(c.results.len(), 1);
+            *h.grabs.borrow()
+        };
+
+        assert_eq!(
+            run_case(Mode::Background),
+            2,
+            "acting mode must capture a fresh frame promptly after command results"
+        );
+        assert_eq!(
+            run_case(Mode::Drive),
+            2,
+            "Drive mode must capture a fresh frame promptly after command results"
+        );
+        assert_eq!(
+            run_case(Mode::DryRun),
+            1,
+            "DryRun posts no OS input and should not trigger an extra post-action capture"
+        );
     }
 
     #[test]
