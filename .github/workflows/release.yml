@@ -33,9 +33,43 @@ jobs:
             exit 1
           fi
 
+  windows-e2e:
+    name: windows-e2e
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
+      - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
+        env:
+          FREEFALL_WINDOWS_E2E: "1"
+        run: |
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          export FREEFALL_PYTHON
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
+          for t in $tests; do
+            echo "== $t"
+            e2e --exact "$t" --test-threads=1 --nocapture
+          done
+
   msi:
     name: msi
-    needs: version
+    needs: windows-e2e
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

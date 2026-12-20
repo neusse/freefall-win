@@ -1,13 +1,19 @@
 # Serialized, on-demand CI merge gate for freefall-win.
 # Runs ONLY when a PR is labeled `ready-to-land` (or triggered manually via
 # workflow_dispatch), one PR at a time, and one job at a time from cheapest
-# Ubuntu checks to Windows MSI so failing PRs never burn Windows runner minutes.
+# Ubuntu checks to path-filtered Windows unit tests. Full desktop E2E and MSI
+# packaging run on releases (.github/workflows/release.yml) or manual dispatch.
 name: CI
 
 on:
   pull_request:
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      run_e2e_and_msi:
+        description: "Also run Windows desktop E2E and MSI build/install check"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,10 +33,37 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'ready-to-land')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      python: ${{ steps.changes.outputs.python }}
+      rust: ${{ steps.changes.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Detect changed ecosystems
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          echo "Changed files:"
+          echo "$changed"
+          if echo "$changed" | grep -Eq '(\.py$|^(pyproject\.toml|requirements.*\.txt|Makefile|schema/|\.github/workflows/ci\.yml))'; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$changed" | grep -Eq '^(clients/|Makefile|\.github/workflows/ci\.yml)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
@@ -117,7 +150,8 @@ jobs:
 
   python-windows:
     name: python-windows
-    needs: audit
+    needs: [lint, audit]
+    if: needs.lint.outputs.python == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -134,7 +168,8 @@ jobs:
 
   rust-windows:
     name: rust-windows
-    needs: python-windows
+    needs: [lint, audit, python-windows]
+    if: always() && needs.audit.result == 'success' && (needs.python-windows.result == 'success' || needs.python-windows.result == 'skipped') && needs.lint.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:
@@ -159,7 +194,8 @@ jobs:
           echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
-      - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
+      - name: Windows end to end on the runner's desktop (manual dispatch only; releases run in release.yml)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_e2e_and_msi == true
         env:
           FREEFALL_WINDOWS_E2E: "1"
         run: |
@@ -173,7 +209,8 @@ jobs:
 
   msi:
     name: msi
-    needs: rust-windows
+    needs: [audit, rust-windows]
+    if: always() && needs.audit.result == 'success' && (needs.rust-windows.result == 'success' || needs.rust-windows.result == 'skipped') && github.event_name == 'workflow_dispatch' && inputs.run_e2e_and_msi == true
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
