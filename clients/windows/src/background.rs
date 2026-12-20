@@ -183,6 +183,88 @@ pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
     l as i32 as isize
 }
 
+/// One child control enumerated inside a target top-level window (#37).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildControl {
+    pub hwnd: isize,
+    pub class: String,
+    pub visible: bool,
+    pub enabled: bool,
+    pub password: bool,
+}
+
+/// Whether a Win32/WinUI window class accepts typed text messages (`WM_CHAR`).
+pub fn is_editable_class(class: &str) -> bool {
+    let lower = class.to_ascii_lowercase();
+    lower == "edit"
+        || lower.starts_with("richedit")
+        || lower == "scintilla"
+        || lower == "notepadtextbox"
+        || lower == "directuihwnd"
+}
+
+/// Choose the child HWND to receive Background text typing (`WM_CHAR`) (#37).
+/// Priority: non-password `focus` (skipping a non-editable top-level container)
+/// → non-password `caret` → `last_clicked` editable child → unique visible
+/// enabled non-password editable child. Never routes text to a password control
+/// or silently drops text onto a non-editable container.
+pub fn select_text_target(
+    focus: isize,
+    caret: isize,
+    last_clicked: Option<isize>,
+    top_hwnd: isize,
+    top_class: &str,
+    children: &[ChildControl],
+) -> Result<isize, String> {
+    let is_password = |h: isize| children.iter().any(|c| c.hwnd == h && c.password);
+    let check_candidate = |h: isize| -> Result<Option<isize>, String> {
+        if h == 0 {
+            return Ok(None);
+        }
+        if is_password(h) {
+            return Err("bad_command: password fields cannot be typed in Background mode".into());
+        }
+        if h == top_hwnd && !is_editable_class(top_class) {
+            return Ok(None);
+        }
+        Ok(Some(h))
+    };
+
+    if let Some(h) = check_candidate(focus)? {
+        return Ok(h);
+    }
+    if let Some(h) = check_candidate(caret)? {
+        return Ok(h);
+    }
+    if let Some(clicked) = last_clicked {
+        if is_password(clicked) {
+            return Err("bad_command: password fields cannot be typed in Background mode".into());
+        }
+        if let Some(c) = children
+            .iter()
+            .find(|c| c.hwnd == clicked && c.visible && c.enabled && is_editable_class(&c.class))
+        {
+            return Ok(c.hwnd);
+        }
+    }
+    let editable: Vec<isize> = children
+        .iter()
+        .filter(|c| c.visible && c.enabled && !c.password && is_editable_class(&c.class))
+        .map(|c| c.hwnd)
+        .collect();
+    match editable.as_slice() {
+        [only] => Ok(*only),
+        [] if is_editable_class(top_class) => Ok(top_hwnd),
+        [] => Err(
+            "no_editable_control: no editable text control found in target window; use type #N or Drive mode".into(),
+        ),
+        _ => Err(
+            "no_editable_control: multiple text fields exist in target window; click a field first or use type #N"
+                .into(),
+        ),
+    }
+}
+
 /// lParam with a point: x in the low word, y in the high word, both signed.
 pub fn point_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
@@ -564,6 +646,72 @@ mod tests {
             posted,
             vec![(7, WM_MOUSEMOVE), (7, WM_LBUTTONDOWN), (7, WM_LBUTTONUP)],
             "cleanup WM_LBUTTONUP must be posted after mid-drag failure"
+        );
+    }
+
+    #[test]
+    fn select_text_target_routes_to_editable_child_skips_passwords_and_fails_closed() {
+        let edit = |hwnd, class: &str, password| ChildControl {
+            hwnd,
+            class: class.into(),
+            visible: true,
+            enabled: true,
+            password,
+        };
+        let fixture_children = vec![
+            edit(10, "Static", false),
+            edit(11, "Edit", false),
+            edit(12, "Edit", true), // password field: never typed into
+            edit(13, "Button", false),
+        ];
+
+        // Unfocused & unclicked: automatically routes to the single non-password Edit (11).
+        assert_eq!(
+            select_text_target(0, 0, None, 1, "FreefallFixture", &fixture_children),
+            Ok(11)
+        );
+        // Even if top-level container has focus (focus == top_hwnd), routes to the Edit child.
+        assert_eq!(
+            select_text_target(1, 0, None, 1, "FreefallFixture", &fixture_children),
+            Ok(11)
+        );
+        // Explicit hwndFocus / hwndCaret on a non-password child wins.
+        assert_eq!(
+            select_text_target(11, 0, None, 1, "FreefallFixture", &fixture_children),
+            Ok(11)
+        );
+        assert_eq!(
+            select_text_target(0, 11, None, 1, "FreefallFixture", &fixture_children),
+            Ok(11)
+        );
+
+        // Focus, caret, or last-clicked on a password field must fail closed.
+        assert!(
+            select_text_target(12, 0, None, 1, "FreefallFixture", &fixture_children)
+                .unwrap_err()
+                .contains("password")
+        );
+        assert!(
+            select_text_target(0, 0, Some(12), 1, "FreefallFixture", &fixture_children)
+                .unwrap_err()
+                .contains("password")
+        );
+
+        // Multiple editable children: last_clicked disambiguates; otherwise fails closed.
+        let two_edits = vec![edit(21, "Edit", false), edit(22, "RichEditD2DPT", false)];
+        assert_eq!(select_text_target(0, 0, Some(22), 2, "Notepad", &two_edits), Ok(22));
+        assert!(
+            select_text_target(0, 0, None, 2, "Notepad", &two_edits)
+                .unwrap_err()
+                .contains("no_editable_control")
+        );
+
+        // Container with zero editable children fails closed instead of silent ok=true.
+        let no_edits = vec![edit(31, "Button", false), edit(32, "Static", false)];
+        assert!(
+            select_text_target(0, 0, None, 3, "Dialog", &no_edits)
+                .unwrap_err()
+                .contains("no_editable_control")
         );
     }
 }

@@ -15,14 +15,17 @@ use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ES_PASSWORD, EnumChildWindows,
+    GUITHREADINFO, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WindowFromPoint,
 };
+use windows::core::BOOL;
 
 use super::{monitor, probe};
 use crate::background::{self, Msg};
@@ -36,6 +39,9 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Last child control clicked in Background mode, used to disambiguate
+    /// subsequent typing when the target app is unfocused (#37).
+    last_clicked: Option<(TargetBinding, isize)>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -47,11 +53,52 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focus window; when
-/// that is null (the app is in the background, so Windows reports no
-/// focus), the caret's window, then the thread's active window, then the
-/// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+unsafe extern "system" fn collect_child(h: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is `&mut Vec<HWND>` from `child_controls` below.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    out.push(h);
+    BOOL(1)
+}
+
+fn child_controls(top: HWND, target: TargetBinding) -> Vec<background::ChildControl> {
+    let mut raw: Vec<HWND> = Vec::new();
+    // SAFETY: callback only pushes into `raw`, which outlives the call.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(top),
+            Some(collect_child),
+            LPARAM(&mut raw as *mut Vec<HWND> as isize),
+        )
+    };
+    raw.into_iter()
+        .filter(|h| owned_by(*h, target))
+        .map(|h| {
+            let class = probe::class_name(h);
+            // SAFETY: read-only queries on an owned child handle.
+            let (visible, enabled, style) = unsafe {
+                (
+                    IsWindowVisible(h).as_bool(),
+                    IsWindowEnabled(h).as_bool(),
+                    GetWindowLongPtrW(h, GWL_STYLE) as u32,
+                )
+            };
+            let password = class.eq_ignore_ascii_case("edit") && (style & ES_PASSWORD as u32) != 0;
+            background::ChildControl {
+                hwnd: h.0 as isize,
+                class,
+                visible,
+                enabled,
+                password,
+            }
+        })
+        .collect()
+}
+
+/// Resolve the target's control that takes keyboard input (#37):
+/// when `require_editable` is true (text typing), routes to an editable
+/// non-password child control and fails closed rather than silently dropping
+/// text onto a non-editable container window.
+fn keyboard_target(target: TargetBinding, last_clicked: Option<isize>, require_editable: bool) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -59,24 +106,37 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         .ok_or("off_target_window")?;
     // A Store app's input thread is its CoreWindow's, not the frame host's.
     let top = probe::hwnd(probe::owner_of(top).1);
+    let top_class = probe::class_name(top);
+    let children = child_controls(top, target);
     // SAFETY: plain queries on a window of the target.
-    unsafe {
+    let (focus, caret, active) = unsafe {
         let thread = GetWindowThreadProcessId(top, None);
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
+        if GetGUIThreadInfo(thread, &mut gui).is_ok() {
+            (
+                gui.hwndFocus.0 as isize,
+                gui.hwndCaret.0 as isize,
+                gui.hwndActive.0 as isize,
+            )
         } else {
-            [0; 3]
-        };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
-        if !owned_by(h, target) {
-            return Err("off_target_window".into());
+            (0, 0, 0)
         }
-        Ok(h)
+    };
+    let chosen = match background::select_text_target(focus, caret, last_clicked, top.0 as isize, &top_class, &children)
+    {
+        Ok(raw) => raw,
+        Err(e) if require_editable => return Err(e),
+        Err(e) if e.contains("password") => return Err(e),
+        Err(_) => winlist::first_window(&[focus, caret, active], top.0 as isize),
+    };
+    let h = probe::hwnd(chosen);
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
     }
+    Ok(h)
 }
 
 /// Resolve the bound target's own window (or leaf child control) containing
@@ -119,8 +179,13 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+fn background(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    last_clicked: &mut Option<(TargetBinding, isize)>,
+) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
+    let has_chars = msgs.iter().any(|m| matches!(m, Msg::Char { .. }));
     let mut focus: Option<HWND> = None;
     background::dispatch_messages(
         &msgs,
@@ -128,6 +193,13 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
         &mut |raw_h, m| match *m {
             Msg::Mouse { msg, x, y, wparam } => {
                 let h = probe::hwnd(raw_h);
+                if matches!(
+                    msg,
+                    background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN
+                ) {
+                    *last_clicked = Some((target, raw_h));
+                    focus = None;
+                }
                 let mut client = POINT {
                     x: x.floor() as i32,
                     y: y.floor() as i32,
@@ -154,7 +226,10 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
             Msg::Key { msg, vk } => {
                 let h = match focus {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => {
+                        let clicked = last_clicked.and_then(|(t, h)| (t == target).then_some(h));
+                        *focus.insert(keyboard_target(target, clicked, has_chars)?)
+                    }
                 };
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
@@ -164,7 +239,10 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
             Msg::Char { unit } => {
                 let h = match focus {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => {
+                        let clicked = last_clicked.and_then(|(t, h)| (t == target).then_some(h));
+                        *focus.insert(keyboard_target(target, clicked, true)?)
+                    }
                 };
                 post(h, background::WM_CHAR, unit as usize, 1)
             }
@@ -317,7 +395,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => background(events, target.ok_or("no_target_app")?, &mut self.last_clicked),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
