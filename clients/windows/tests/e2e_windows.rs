@@ -1140,3 +1140,16 @@ fn private_pid_target_and_pre_brain_validation_cli() {
     };
     assert_eq!(target.pid, fx.pid);
 }
+
+#[test]
+fn monitor_restarts_cleanly_after_drop_joining_hook_thread() {
+    if !enabled() {
+        return;
+    }
+    for _ in 0..3 {
+        let m = win::monitor::Monitor::start().unwrap();
+        assert_ne!(win::monitor::user_input_count(), u64::MAX);
+        assert!(m.drain().is_empty());
+        drop(m);
+    }
+}

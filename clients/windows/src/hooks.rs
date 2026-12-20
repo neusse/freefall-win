@@ -46,15 +46,21 @@ pub fn pumped(get_message: i32) -> Pumped {
     }
 }
 
-/// When the hook thread dies, Esc twice can no longer be seen: the session
-/// stops as if the user pressed it (fail-safe), and the run ends.
-pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
-    let esc = |t| UserEvent {
-        kind: UserEventKind::KeyDown { escape: true },
+/// Whether the hook message loop exited unexpectedly (#49): any `GetMessageW`
+/// failure, or a `WM_QUIT` received when `Monitor` is not shutting down.
+pub fn loop_exited_unexpectedly(pumped: Pumped, stopping: bool) -> bool {
+    matches!(pumped, Pumped::Failed) || (matches!(pumped, Pumped::Quit) && !stopping)
+}
+
+/// When the hook thread dies unexpectedly, Esc twice can no longer be seen:
+/// emit a dedicated `HooksLost` event so the session stops fail-safe with an
+/// accurate `"input hooks lost"` reason (#49).
+pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
+    [UserEvent {
+        kind: UserEventKind::HooksLost,
         tag: 0,
         t,
-    };
-    [esc(t), esc(t + 0.01)]
+    }]
 }
 
 /// Input that stops a typed line in drive mode: a key or button press or a
@@ -164,5 +170,19 @@ mod tests {
         assert!(!user(keyboard(WM_KEYUP, 0x10, 0, 0.0)));
         assert!(!user(mouse(WM_LBUTTONUP, 0, 0.0)));
         assert!(!user(mouse(WM_MOUSEMOVE, 0, 0.0)));
+    }
+
+    #[test]
+    fn unexpected_quit_marks_hooks_lost_and_emits_hooks_lost_event() {
+        assert!(loop_exited_unexpectedly(Pumped::Failed, false));
+        assert!(loop_exited_unexpectedly(Pumped::Failed, true));
+        assert!(loop_exited_unexpectedly(Pumped::Quit, false));
+        assert!(!loop_exited_unexpectedly(Pumped::Quit, true));
+        assert!(!loop_exited_unexpectedly(Pumped::Message, false));
+
+        let mut a = InputArbiter::new();
+        let decisions: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
+        assert_eq!(decisions, vec![Decision::KillAll]);
+        assert_eq!(a.kill.reason(), Some("input hooks lost"));
     }
 }

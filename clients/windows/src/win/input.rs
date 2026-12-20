@@ -324,6 +324,14 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
+        // Fail safe if an elevated window holds foreground while we are not
+        // elevated (#49): Windows UIPI blocks both SendInput and low-level Esc hooks.
+        let self_elev = probe::self_elevation();
+        // SAFETY: plain read of the foreground window handle.
+        let initial_front = unsafe { GetForegroundWindow() };
+        if !initial_front.0.is_null() {
+            keys::check_drive_foreground(self_elev, probe::elevation(probe::pid_of(initial_front)))?;
+        }
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
@@ -355,12 +363,18 @@ impl WinInput {
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
-        // review): Esc, a takeover, a held modifier or another window in
-        // front stops the line within one pause.
+        // review): Esc, a takeover, a held modifier, an elevated foreground
+        // window (#49), or another window in front stops the line within one pause.
         let user_input = monitor::user_input_count;
-        // SAFETY: GetAsyncKeyState only reads key state.
-        let modifiers =
-            |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
+        // SAFETY: GetAsyncKeyState and GetForegroundWindow are plain reads.
+        let modifiers = |held: &Held| {
+            keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held))?;
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                keys::check_drive_foreground(self_elev, probe::elevation(probe::pid_of(fg)))?;
+            }
+            Ok(())
+        };
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));

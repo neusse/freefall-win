@@ -1058,6 +1058,23 @@ fn dry_run_mode_never_takes_over_on_user_input_but_esc_twice_still_stops() {
 }
 
 #[test]
+fn hooks_lost_stops_session_with_accurate_reason_not_escape_twice() {
+    let (mut c, mut brain, h) = drive_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    let lost = UserEvent {
+        kind: UserEventKind::HooksLost,
+        tag: 0,
+        t: 5.0,
+    };
+    assert_eq!(c.on_user_event(lost).unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    assert_eq!(c.stop_reason(), Some("input hooks lost"));
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["released"], json!(["control"]));
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
 fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     let (mut c, mut brain, h) = drive_session();
     // Windows cuts the post short after the first event of `press control+c`.

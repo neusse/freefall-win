@@ -5,7 +5,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::safety::UserEvent;
@@ -80,6 +81,9 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    stopping: Arc<AtomicBool>,
+    reported_lost: AtomicBool,
+    join: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
@@ -88,9 +92,13 @@ impl Monitor {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        LOST.store(false, Ordering::SeqCst);
+        USER_INPUT.store(0, Ordering::SeqCst);
         now();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping_thread = Arc::clone(&stopping);
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
                 // SAFETY: hooks are installed and removed on this thread, which
@@ -115,15 +123,16 @@ impl Monitor {
                     let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                     let mut msg = MSG::default();
                     loop {
-                        match hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) {
+                        let p = hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0);
+                        match p {
                             Pumped::Message => {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
-                            Pumped::Quit => break,
-                            Pumped::Failed => {
-                                // Never spin on -1: end the loop and stop the session.
-                                LOST.store(true, Ordering::SeqCst);
+                            Pumped::Quit | Pumped::Failed => {
+                                if hooks::loop_exited_unexpectedly(p, stopping_thread.load(Ordering::SeqCst)) {
+                                    LOST.store(true, Ordering::SeqCst);
+                                }
                                 break;
                             }
                         }
@@ -133,17 +142,32 @@ impl Monitor {
                 }
             })
             .map_err(|e| format!("monitor: {e}"))?;
-        let thread = ready_rx
+        let thread = match ready_rx
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+            .map_err(|_| "monitor: hook thread did not start".to_string())
+            .and_then(|r| r)
+        {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = join.join();
+                return Err(e);
+            }
+        };
+        Ok(Monitor {
+            rx,
+            thread,
+            stopping,
+            reported_lost: AtomicBool::new(false),
+            join: Some(join),
+        })
     }
 
-    /// Everything the user did since the last call. If the hook thread died,
-    /// Esc twice can no longer be seen: report it as pressed (fail-safe).
+    /// Everything the user did since the last call. If the hook thread died
+    /// unexpectedly, report `HooksLost` once (while keeping `LOST` latched so
+    /// `user_input_count()` stays `u64::MAX` for fail-safe typing stop).
     pub fn drain(&self) -> Vec<UserEvent> {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
-        if LOST.swap(false, Ordering::SeqCst) {
+        if LOST.load(Ordering::SeqCst) && !self.reported_lost.swap(true, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
         }
         events
@@ -152,14 +176,18 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
         if let Some(sink) = SINK.get()
             && let Ok(mut g) = sink.lock()
         {
             *g = None;
         }
-        // SAFETY: ends the hook thread's message loop; it unhooks itself.
+        // SAFETY: ends the hook thread's message loop; it unhooks itself before join returns.
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }
