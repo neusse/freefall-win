@@ -122,22 +122,24 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
-    for m in msgs {
-        match m {
+    background::dispatch_messages(
+        &msgs,
+        &mut |x, y| target_window_at(target, x, y).map(|h| h.0 as isize),
+        &mut |raw_h, m| match *m {
             Msg::Mouse { msg, x, y, wparam } => {
-                let h = target_window_at(target, x, y)?;
+                let h = probe::hwnd(raw_h);
                 let mut client = POINT {
                     x: x.floor() as i32,
                     y: y.floor() as i32,
                 };
-                // SAFETY: valid window and out pointer.
+                // SAFETY: valid owned window and out pointer.
                 unsafe {
                     let _ = ScreenToClient(h, &mut client);
                 }
-                post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                post(h, msg, wparam, background::point_lparam(client.x, client.y))
             }
             Msg::Wheel { msg, x, y, delta } => {
-                let h = target_window_at(target, x, y)?;
+                let h = probe::hwnd(raw_h);
                 let screen = POINT {
                     x: x.floor() as i32,
                     y: y.floor() as i32,
@@ -147,7 +149,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     msg,
                     ((delta as u16) as usize) << 16,
                     background::point_lparam(screen.x, screen.y),
-                )?;
+                )
             }
             Msg::Key { msg, vk } => {
                 let h = match focus {
@@ -157,18 +159,19 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                 let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))
             }
             Msg::Char { unit } => {
                 let h = match focus {
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                post(h, background::WM_CHAR, unit as usize, 1)?;
+                post(h, background::WM_CHAR, unit as usize, 1)
             }
-            Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
-        }
-    }
+            Msg::Sleep { .. } => Ok(()),
+        },
+        &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )?;
     Ok("pid-events")
 }
 
