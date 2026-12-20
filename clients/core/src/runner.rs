@@ -33,6 +33,8 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// 1-based display index for full-screen capture (default: 1, primary) (#26).
+    pub display: u32,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +46,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        display: 1,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -232,6 +235,8 @@ pub fn run_with_output(
             binding: hooks.target,
             name: name.clone(),
         };
+    } else {
+        cfg.scope = CaptureScope::FullScreen { display: a.display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);

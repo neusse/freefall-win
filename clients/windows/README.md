@@ -6,7 +6,10 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide] [--private APP]
+                 [--display N] [--capture wgc|gdi] [--seconds N] [--yes]
+freefall-windows --check-capture # verify local session, privacy, WGC and D3D11/WARP
+freefall-windows --list-displays # print connected monitors locally without starting a brain
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -80,10 +83,18 @@ the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
 physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
-showing the largest part of the app's topmost visible window. It stays on
-that monitor for the session. If you move the app to another monitor, start
-a new session there.
+the primary monitor (display 1) by default, or an explicit monitor via
+`--display N` (run `--list-displays` to see connected monitors and origins).
+At startup, `--private APP` picks the monitor showing the largest part of the
+app's topmost visible window. Both `--private` and `--display N` pin their
+monitor by `HMONITOR` so plugging or unplugging another display never shifts
+capture onto a different monitor; if a monitor temporarily disconnects,
+capture pauses (`UnknownDisplay`) and resumes when it returns, and pointer
+commands referencing a moved display are refused with `stale_target`. Use
+`--check-capture` to test WGC/D3D11 (including software WARP fallback) and
+Windows privacy consent locally, or `--capture gdi` for opt-in full-screen GDI
+fallback on display drivers without WGC (refused in `--private` mode, Session
+0, or when Windows privacy settings deny capture).
 
 ## Tests
 
