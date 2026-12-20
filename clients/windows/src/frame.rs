@@ -34,6 +34,30 @@ pub fn has_pixels(width: i32, height: i32) -> bool {
     width > 0 && height > 0
 }
 
+/// How an incoming WGC frame's content size compares to the current frame pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolResize {
+    /// Same dimensions as the pool: read directly without recreating.
+    Unchanged,
+    /// Smaller in at least one axis and larger in neither: the frame fits
+    /// unclipped inside the current texture, then shrink the pool for later.
+    Shrank,
+    /// Larger in width, height, or both: the frame's texture is clipped to the
+    /// old pool, so drop it, recreate immediately, and wait for a full frame.
+    Grew,
+}
+
+/// Classify a non-empty frame's content size against the current WGC pool size.
+pub fn pool_resize(pool: [i32; 2], content: [i32; 2]) -> PoolResize {
+    if content[0] > pool[0] || content[1] > pool[1] {
+        PoolResize::Grew
+    } else if content != pool {
+        PoolResize::Shrank
+    } else {
+        PoolResize::Unchanged
+    }
+}
+
 impl Bgra {
     pub fn black(width: u32, height: u32) -> Bgra {
         let mut data = vec![0u8; width as usize * height as usize * 4];
@@ -262,6 +286,20 @@ mod tests {
         assert!(!has_pixels(1280, 0));
         assert!(!has_pixels(-1, -1));
         assert!(has_pixels(1280, 720));
+    }
+
+    #[test]
+    fn pool_resize_detects_growth_shrink_and_mixed_axes() {
+        assert_eq!(pool_resize([440, 200], [440, 200]), PoolResize::Unchanged);
+        assert_eq!(pool_resize([440, 200], [320, 200]), PoolResize::Shrank);
+        assert_eq!(pool_resize([440, 200], [440, 150]), PoolResize::Shrank);
+        assert_eq!(pool_resize([440, 200], [320, 150]), PoolResize::Shrank);
+        assert_eq!(pool_resize([440, 200], [640, 200]), PoolResize::Grew);
+        assert_eq!(pool_resize([440, 200], [440, 340]), PoolResize::Grew);
+        assert_eq!(pool_resize([440, 200], [640, 340]), PoolResize::Grew);
+        // Growing one axis while shrinking the other still exceeds the pool.
+        assert_eq!(pool_resize([440, 200], [300, 340]), PoolResize::Grew);
+        assert_eq!(pool_resize([440, 200], [640, 150]), PoolResize::Grew);
     }
 
     #[test]

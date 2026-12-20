@@ -206,6 +206,7 @@ impl D3d {
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
+    item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
@@ -219,6 +220,7 @@ impl Stream {
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
+            item,
             pool,
             session,
             size,
@@ -226,16 +228,31 @@ impl Stream {
         })
     }
 
+    /// Replace the pool and capture session at `size`, starting the new
+    /// session before closing the old one so Windows keeps its capture border
+    /// continuous and immediately delivers a fresh full-sized frame even if
+    /// the resized window is now static (#20).
+    fn reopen(&mut self, d3d: &D3d, size: SizeInt32) -> Result<(), String> {
+        let pool = create_free_threaded(&d3d.winrt, FORMAT, 2, size)?;
+        let session = pool.CreateCaptureSession(&self.item).map_err(err("session"))?;
+        session.StartCapture().map_err(err("start"))?;
+        let old_session = std::mem::replace(&mut self.session, session);
+        let old_pool = std::mem::replace(&mut self.pool, pool);
+        let _ = old_session.Close();
+        let _ = old_pool.Close();
+        self.size = size;
+        Ok(())
+    }
+
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one.
+    /// previous one. When the captured window grows past the current frame
+    /// pool, drops the clipped frame, reopens the pool/session at the new
+    /// dimensions, and waits for an unclipped frame (#20).
     fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
-        let deadline = Instant::now()
-            + if self.last.is_none() {
-                FIRST_FRAME_WAIT
-            } else {
-                Duration::ZERO
-            };
+        let mut waiting = self.last.is_none();
+        let mut deadline = Instant::now() + if waiting { FIRST_FRAME_WAIT } else { Duration::ZERO };
+        let mut resize_deadline: Option<Instant> = None;
         loop {
             let mut newest = None;
             while let Ok(f) = self.pool.TryGetNextFrame() {
@@ -251,23 +268,42 @@ impl Stream {
                     // the last frame, as for an unchanged screen.
                     let _ = f.Close();
                 } else {
-                    let surface = f.Surface().map_err(err("surface"))?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                    // SAFETY: the surface wraps a D3D11 texture on our device.
-                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                    let img = d3d.read(&texture, content);
-                    let _ = f.Close();
-                    if content.Width != self.size.Width || content.Height != self.size.Height {
-                        // The window or monitor changed size: new buffers for the next frames.
-                        self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
-                            .map_err(err("recreate"))?;
-                        self.size = content;
+                    match frame::pool_resize([self.size.Width, self.size.Height], [content.Width, content.Height]) {
+                        frame::PoolResize::Grew => {
+                            // The frame's texture was allocated at the smaller
+                            // pool size and clips the grown area. Drop it,
+                            // reopen at the new size so DWM sends a fresh
+                            // unclipped frame even on a static window, and wait.
+                            let _ = f.Close();
+                            self.reopen(d3d, content)?;
+                            waiting = true;
+                            let limit = *resize_deadline.get_or_insert_with(|| Instant::now() + FIRST_FRAME_WAIT);
+                            if limit > deadline {
+                                deadline = limit;
+                            }
+                        }
+                        resize => {
+                            let surface = f.Surface().map_err(err("surface"))?;
+                            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                            // SAFETY: the surface wraps a D3D11 texture on our device.
+                            let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                            let img = d3d.read(&texture, content);
+                            let _ = f.Close();
+                            if resize == frame::PoolResize::Shrank {
+                                // The frame fits in the current buffer; shrink
+                                // the pool for subsequent frames.
+                                self.pool
+                                    .Recreate(&d3d.winrt, FORMAT, 2, content)
+                                    .map_err(err("recreate"))?;
+                                self.size = content;
+                            }
+                            self.last = Some(img?);
+                            waiting = false;
+                        }
                     }
-                    self.last = Some(img?);
                 }
             }
-            if self.last.is_some() || Instant::now() >= deadline {
+            if (!waiting && self.last.is_some()) || Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
