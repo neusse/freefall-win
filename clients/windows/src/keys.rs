@@ -48,9 +48,11 @@ pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x
 const NAMED: &[(&str, u16)] = &[
     ("delete", 0x08),
     ("backspace", 0x08),
+    ("bksp", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
     ("enter", 0x0D),
+    ("ret", 0x0D),
     ("capslock", 0x14),
     ("escape", 0x1B),
     ("esc", 0x1B),
@@ -63,19 +65,27 @@ const NAMED: &[(&str, u16)] = &[
     ("up", 0x26),
     ("right", 0x27),
     ("down", 0x28),
+    ("printscreen", 0x2C),
+    ("prtsc", 0x2C),
+    ("insert", 0x2D),
+    ("ins", 0x2D),
     ("forwarddelete", 0x2E),
+    ("del", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
     ("win", 0x5B),
     ("rightcmd", 0x5C),
+    ("rightwin", 0x5C),
     ("shift", 0xA0),
     ("rightshift", 0xA1),
     ("control", 0xA2),
     ("ctrl", 0xA2),
     ("rightcontrol", 0xA3),
+    ("rightctrl", 0xA3),
     ("option", 0xA4),
     ("alt", 0xA4),
     ("rightoption", 0xA5),
+    ("rightalt", 0xA5),
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
@@ -90,12 +100,20 @@ const EXTENDED: &[&str] = &[
     "up",
     "right",
     "down",
+    "printscreen",
+    "prtsc",
+    "insert",
+    "ins",
     "forwarddelete",
+    "del",
     "cmd",
     "win",
     "rightcmd",
+    "rightwin",
     "rightcontrol",
+    "rightctrl",
     "rightoption",
+    "rightalt",
     "mute",
     "volumedown",
     "volumeup",
@@ -116,7 +134,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         return Ok(Vk::Code(*vk));
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
-        && (1..=12).contains(&n)
+        && (1..=24).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
@@ -129,8 +147,8 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
 }
 
 /// The virtual keys of [`EXTENDED`], for messages built from a code.
-pub const EXTENDED_VKS: [u16; 16] = [
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
+pub const EXTENDED_VKS: [u16; 18] = [
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
 ];
 
 pub fn is_extended(key: &str) -> bool {
@@ -199,20 +217,39 @@ pub const TYPE_GAP_MS: u64 = 15;
 pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     let mut out = Vec::with_capacity(events.len());
     let mut gap = Vec::with_capacity(events.len());
+    let mut trailing_cr = false;
+    let mut prev_unicode = false;
     for e in events {
         let PlannedEvent::Unicode { text } = e else {
+            trailing_cr = false;
+            prev_unicode = false;
             out.push(e.clone());
             gap.push(false);
             continue;
         };
-        let text = text.replace("\r\n", "\n");
-        for (i, ch) in text.chars().enumerate() {
-            if i > 0 {
+        let mut chars = text.chars().peekable();
+        if trailing_cr && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+        trailing_cr = false;
+        while let Some(ch) = chars.next() {
+            let emit = if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                } else if chars.peek().is_none() {
+                    trailing_cr = true;
+                }
+                '\n'
+            } else {
+                ch
+            };
+            if prev_unicode {
                 out.push(PlannedEvent::Sleep { ms: TYPE_GAP_MS });
                 gap.push(true);
             }
-            out.push(PlannedEvent::Unicode { text: ch.to_string() });
+            out.push(PlannedEvent::Unicode { text: emit.to_string() });
             gap.push(false);
+            prev_unicode = true;
         }
     }
     (out, gap)
@@ -582,9 +619,12 @@ pub fn records_with(
                 let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
                     return Err("scroll distance exceeds the Windows wheel range".into());
                 };
+                let right = left
+                    .checked_neg()
+                    .ok_or("scroll distance exceeds the Windows wheel range")?;
                 for (flags, data) in [
                     (MOUSEEVENTF_WHEEL, i32::from(up)),
-                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+                    (MOUSEEVENTF_HWHEEL, i32::from(right)),
                 ] {
                     if data != 0 {
                         out.push(Record::Mouse {
@@ -645,7 +685,7 @@ mod tests {
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f13").is_err());
+        assert!(virtual_key("f25").is_err());
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
         for k in EXTENDED {
@@ -1460,5 +1500,122 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    #[test]
+    fn right_side_modifiers_extended_keys_and_aliases_map_accurately() {
+        for (name, vk, extended) in [
+            ("rightctrl", 0xA3, true),
+            ("rightalt", 0xA5, true),
+            ("rightwin", 0x5C, true),
+            ("del", 0x2E, true),
+            ("forwarddelete", 0x2E, true),
+            ("insert", 0x2D, true),
+            ("ins", 0x2D, true),
+            ("printscreen", 0x2C, true),
+            ("prtsc", 0x2C, true),
+            ("bksp", 0x08, false),
+            ("ret", 0x0D, false),
+            ("f13", 0x7C, false),
+            ("f24", 0x87, false),
+        ] {
+            assert_eq!(virtual_key(name).unwrap(), Vk::Code(vk), "{name}");
+            assert_eq!(is_extended(name), extended, "{name} extended");
+            assert_eq!(EXTENDED_VKS.contains(&vk), extended, "{name} EXTENDED_VKS");
+            let recs = records(&[PlannedEvent::KeyDown { key: name.into() }], [0, 0, 1920, 1080]).unwrap();
+            let expected_flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+            assert_eq!(
+                recs,
+                vec![Record::Key {
+                    vk,
+                    scan: 0,
+                    flags: expected_flags,
+                }],
+                "{name} SendInput record"
+            );
+        }
+        // Background mode must also refuse right-side modifier aliases.
+        for modifier in ["rightctrl", "rightalt", "rightwin"] {
+            assert!(
+                crate::background::messages(&[PlannedEvent::KeyDown { key: modifier.into() }]).is_err(),
+                "background should refuse modifier alias {modifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn crlf_across_adjacent_unicode_chunks_emits_single_return() {
+        let chunks = [
+            PlannedEvent::Unicode { text: "a\r".into() },
+            PlannedEvent::Unicode { text: "\nb".into() },
+        ];
+        let (paced, _gaps) = pace_typing(&chunks);
+        let typed_chars: Vec<&str> = paced
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::Unicode { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            typed_chars,
+            vec!["a", "\n", "b"],
+            "split CRLF across adjacent Unicode chunks must emit one Return, not two"
+        );
+        // Double CR followed by LF (`\r\r\n`) must still emit two Returns.
+        let double = [
+            PlannedEvent::Unicode { text: "a\r\r".into() },
+            PlannedEvent::Unicode { text: "\nb".into() },
+        ];
+        let (paced_double, _) = pace_typing(&double);
+        let returns = paced_double
+            .iter()
+            .filter(|e| matches!(e, PlannedEvent::Unicode { text } if text == "\n" || text == "\r"))
+            .count();
+        assert_eq!(returns, 2);
+    }
+
+    #[test]
+    fn small_nonzero_scroll_and_direction_parity_in_drive_and_background() {
+        use crate::background::{self, Msg, WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 1920.0, 1080.0],
+            frame: [1920, 1080],
+        };
+        let screen = [0, 0, 1920, 1080];
+        // Tiny 1px scrolls in each direction must still produce >= 1 line (40 wheel units)
+        // with Windows wheel signs: positive WHEEL=up, positive HWHEEL=right.
+        for (cmd, expected_drive, expected_bg) in [
+            ("scroll 10 10 0 1", (MOUSEEVENTF_WHEEL, -40), (WM_MOUSEWHEEL, -40i16)),
+            ("scroll 10 10 0 -1", (MOUSEEVENTF_WHEEL, 40), (WM_MOUSEWHEEL, 40i16)),
+            ("scroll 10 10 1 0", (MOUSEEVENTF_HWHEEL, 40), (WM_MOUSEHWHEEL, 40i16)),
+            ("scroll 10 10 -1 0", (MOUSEEVENTF_HWHEEL, -40), (WM_MOUSEHWHEEL, -40i16)),
+        ] {
+            let events = plan(&parse(cmd).unwrap(), &map).unwrap();
+            let drive_wheel: Vec<(u32, i32)> = records(&events, screen)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::Mouse { flags, data, .. } if flags == MOUSEEVENTF_WHEEL || flags == MOUSEEVENTF_HWHEEL => {
+                        Some((flags, data))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(drive_wheel, vec![expected_drive], "drive {cmd}");
+
+            let bg_wheel: Vec<(u32, i16)> = background::messages(&events)
+                .unwrap()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Msg::Wheel { msg, delta, .. } => Some((msg, delta)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bg_wheel, vec![expected_bg], "background {cmd}");
+        }
     }
 }

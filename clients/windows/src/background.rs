@@ -53,18 +53,21 @@ fn button_msgs(b: Button) -> (u32, u32, u32, usize) {
     }
 }
 
-const MODIFIER_NAMES: [&str; 12] = [
+const MODIFIER_NAMES: [&str; 15] = [
     "cmd",
     "win",
     "rightcmd",
+    "rightwin",
     "shift",
     "rightshift",
     "control",
     "ctrl",
     "rightcontrol",
+    "rightctrl",
     "option",
     "alt",
     "rightoption",
+    "rightalt",
     "fn",
 ];
 
