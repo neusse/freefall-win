@@ -803,6 +803,80 @@ fn background_click_reaches_occluded_fixture_button() {
     drop(cover);
 }
 
+/// Regression (#37): Background typing into an unfocused Win32 window must
+/// route WM_CHAR to the editable child control rather than silently dropping
+/// text on the top-level container window.
+#[test]
+fn background_typing_delivers_text_to_unfocused_fixture_edit_control() {
+    if !enabled() {
+        return;
+    }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent;
+
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    let mut b = win::backends(Some(target), true).unwrap();
+    let rect = win::probe::windows()
+        .into_iter()
+        .find(|(_, w)| w.owner.pid == target.pid)
+        .expect("fixture window")
+        .1
+        .rect;
+
+    // Type directly in Background mode without clicking or focusing the Name field first.
+    let typed = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode {
+                text: "bg-typed-ok".into(),
+            }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(typed, "pid-events");
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Press the "Press me" button in Background mode and confirm the Name Edit received the text.
+    let frame = [rect[2].round() as u32, rect[3].round() as u32];
+    let tree = b.ax.tree(target, rect, frame).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, frame);
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .unwrap_or_else(|| panic!("no Press me button in {table:?}"));
+    let btn_x = rect[0] + button.x as f64 + button.w as f64 / 2.0;
+    let btn_y = rect[1] + button.y as f64 + button.h as f64 / 2.0;
+    b.input
+        .post(
+            &[
+                PlannedEvent::MouseMove { x: btn_x, y: btn_y },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+
+    let pressed = fx
+        .out
+        .recv_timeout(Duration::from_secs(3))
+        .expect("fixture saw no button press");
+    assert_eq!(pressed, "pressed name=bg-typed-ok");
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
