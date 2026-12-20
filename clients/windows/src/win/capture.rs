@@ -21,8 +21,8 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HMODULE, LPARAM, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
@@ -30,12 +30,15 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, Interface};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 use super::jpeg::Jpeg;
 use super::probe;
@@ -45,8 +48,77 @@ use crate::winlist;
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 
+fn format_winrt_err(e: windows::core::Error) -> String {
+    format!("{} ({:#010x})", e.message(), e.code().0 as u32)
+}
+
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("capture: {what}: {e}")
+    move |e| frame::explain_winrt_capture_error(what, &format_winrt_err(e))
+}
+
+fn read_reg_sz(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut buf = [0u16; 64];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: stack-allocated UTF-16 output buffer with its exact byte length.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = (bytes as usize / size_of::<u16>()).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    Some(s.trim_end_matches('\0').to_string())
+}
+
+fn read_reg_dword(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: valid out pointer to a local u32 with its exact byte length.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
+
+pub(super) fn read_session_id() -> Option<u32> {
+    let mut session = 0u32;
+    // SAFETY: a plain out-parameter call on this process's own id.
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+        .ok()
+        .map(|_| session)
+}
+
+pub(super) fn read_privacy_consent() -> frame::PrivacyConsent {
+    const CONSENT_KEY: PCWSTR = w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\graphicsCaptureProgrammatic"
+    );
+    const NONPACKAGED_KEY: PCWSTR = w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\graphicsCaptureProgrammatic\\NonPackaged"
+    );
+    const POLICY_KEY: PCWSTR = w!("SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy");
+
+    let policy = read_reg_dword(HKEY_LOCAL_MACHINE, POLICY_KEY, w!("LetAppsGraphicsCaptureProgrammatic"));
+    let hklm = read_reg_sz(HKEY_LOCAL_MACHINE, CONSENT_KEY, w!("Value"));
+    let hkcu = read_reg_sz(HKEY_CURRENT_USER, CONSENT_KEY, w!("Value"));
+    let hkcu_np = read_reg_sz(HKEY_CURRENT_USER, NONPACKAGED_KEY, w!("Value"));
+    frame::privacy_consent(policy, hklm.as_deref(), hkcu.as_deref(), hkcu_np.as_deref())
 }
 
 // Activate WinRT capture statics freshly via `windows::core::factory` instead
@@ -63,7 +135,6 @@ fn pin_capture_dll() -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    use windows::core::w;
 
     if !PINNED_CAPTURE_DLL.load(Ordering::Acquire).is_null() {
         return Ok(());
@@ -80,10 +151,6 @@ fn pin_capture_dll() -> Result<(), String> {
         let _ = unsafe { FreeLibrary(module) };
     }
     Ok(())
-}
-
-fn format_winrt_err(e: windows::core::Error) -> String {
-    format!("{} ({:#010x})", e.message(), e.code().0)
 }
 
 fn is_supported() -> Result<bool, String> {
@@ -130,14 +197,14 @@ struct D3d {
 }
 
 impl D3d {
-    fn new() -> Result<D3d, String> {
+    fn create(driver: D3D_DRIVER_TYPE) -> Result<D3d, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: out pointers are valid for the call.
         unsafe {
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -147,9 +214,9 @@ impl D3d {
                 Some(&mut context),
             )
         }
-        .map_err(err("D3D11 device"))?;
-        let device = device.ok_or("capture: no D3D11 device")?;
-        let context = context.ok_or("capture: no D3D11 context")?;
+        .map_err(format_winrt_err)?;
+        let device = device.ok_or("no D3D11 device")?;
+        let context = context.ok_or("no D3D11 context")?;
         // The frame pools are free-threaded: Windows uses this device from its
         // capture thread while ours copies and maps on the immediate context.
         // The immediate context is not thread-safe on its own.
@@ -162,6 +229,13 @@ impl D3d {
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
         Ok(D3d { device, context, winrt })
+    }
+
+    fn new() -> Result<(D3d, frame::D3dAdapter), String> {
+        frame::try_with_warp(
+            || Self::create(D3D_DRIVER_TYPE_HARDWARE),
+            || Self::create(D3D_DRIVER_TYPE_WARP),
+        )
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
@@ -367,24 +441,47 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
 }
 
+/// Verify session, Windows privacy consent, WGC support, displays, D3D11
+/// (hardware or WARP), and WIC JPEG locally without capturing any frame (#21).
+pub fn check_capture() -> Result<String, String> {
+    pin_capture_dll()?;
+    let session = read_session_id();
+    let consent = read_privacy_consent();
+    let supported = is_supported();
+    if let Some(why) = frame::capture_preflight(session, consent, supported) {
+        return Err(why);
+    }
+    let monitors = monitors();
+    if monitors.is_empty() {
+        return Err("capture: no monitor".into());
+    }
+    let (_d3d, adapter) = D3d::new()?;
+    let _jpeg = Jpeg::new()?;
+    let n = monitors.len();
+    let s = if n == 1 { "" } else { "s" };
+    let session_str = session.map_or_else(|| "unknown".into(), |id| id.to_string());
+    Ok(format!(
+        "capture ok: Windows.Graphics.Capture supported (session {session_str}, D3D11 {}, {n} display{s})",
+        adapter.label()
+    ))
+}
+
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
         pin_capture_dll()?;
-        let mut session = 0u32;
-        // SAFETY: a plain out-parameter call on this process's own id.
-        let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
-            .ok()
-            .map(|_| session);
+        let session = read_session_id();
+        let consent = read_privacy_consent();
         let supported = is_supported();
-        if let Some(why) = frame::capture_unavailable(session, supported) {
+        if let Some(why) = frame::capture_preflight(session, consent, supported) {
             return Err(why);
         }
         let monitors = monitors();
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
+        let (d3d, _adapter) = D3d::new()?;
         Ok(WinCapture {
-            d3d: D3d::new()?,
+            d3d,
             jpeg: Jpeg::new()?,
             monitors,
             streams: HashMap::new(),
@@ -555,5 +652,17 @@ impl Capture for WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warp_d3d11_device_initializes_on_windows() {
+        crate::win::init().unwrap();
+        let d3d = D3d::create(D3D_DRIVER_TYPE_WARP).expect("WARP D3D11 device");
+        drop(d3d);
     }
 }

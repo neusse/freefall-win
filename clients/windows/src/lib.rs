@@ -57,16 +57,75 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
-/// The binary: `--fake` runs the fake backends on any OS; otherwise the real
-/// Windows backends (Windows only).
+/// Parsed top-level command for `freefall-windows`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Standalone local capture diagnostic (`--check-capture`): checks session,
+    /// OS privacy consent, WGC support, and D3D11/WARP without starting a
+    /// brain, capturing any frame, or installing hooks (#21).
+    CheckCapture,
+    Run(Args),
+}
+
+pub fn parse_command(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|a| a == "--check-capture") {
+        if args.len() > 1 {
+            return Err("--check-capture runs alone and cannot be combined with other flags".into());
+        }
+        return Ok(Command::CheckCapture);
+    }
+    runner::parse_args(args).map(Command::Run).map_err(|e| {
+        if e == runner::USAGE {
+            format!("{e}\n       --check-capture")
+        } else {
+            e
+        }
+    })
+}
+
+pub fn run_check_capture(
+    check: impl FnOnce() -> Result<String, String>,
+    mut out: impl FnMut(String),
+    mut err: impl FnMut(String),
+) -> i32 {
+    match check() {
+        Ok(line) => {
+            out(line);
+            0
+        }
+        Err(e) => {
+            err(format!("error: {e}"));
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_capture_local() -> Result<String, String> {
+    win::check_capture()
+}
+
+#[cfg(not(windows))]
+fn check_capture_local() -> Result<String, String> {
+    Err("--check-capture runs on Windows only".into())
+}
+
+/// The binary: `--check-capture` checks capture support locally; `--fake` runs
+/// the fake backends on any OS; otherwise the real Windows backends.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
-        Ok(a) => a,
+    let cmd = match parse_command(&args) {
+        Ok(cmd) => cmd,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
+    };
+    let a = match cmd {
+        Command::CheckCapture => {
+            return run_check_capture(check_capture_local, |l| println!("{l}"), |l| eprintln!("{l}"));
+        }
+        Command::Run(a) => a,
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
@@ -201,5 +260,47 @@ mod tests {
                 .unwrap_err()
                 .contains("Windows only")
         );
+    }
+
+    #[test]
+    fn check_capture_parses_standalone_and_rejects_other_flags() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(parse_command(&s(&["--check-capture"])), Ok(Command::CheckCapture));
+        assert!(
+            parse_command(&s(&["--check-capture", "--fake"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        assert!(
+            parse_command(&s(&["--private", "notepad", "--check-capture"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        assert!(
+            parse_command(&s(&["--check-capture", "--check-capture"]))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        let usage = parse_command(&s(&["--help"])).unwrap_err();
+        assert!(usage.contains("--check-capture"), "{usage}");
+    }
+
+    #[test]
+    fn check_capture_reports_zero_on_ok_and_one_on_diagnostics_failure() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_check_capture(
+            || Ok("capture ok: Windows.Graphics.Capture supported".into()),
+            |l| out.push(l),
+            |l| err.push(l),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out, ["capture ok: Windows.Graphics.Capture supported"]);
+        assert!(err.is_empty());
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_check_capture(|| Err("capture: session 0".into()), |l| out.push(l), |l| err.push(l));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, ["error: capture: session 0"]);
     }
 }

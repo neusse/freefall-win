@@ -46,6 +46,14 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
     )
 }
 
+/// Check Windows session, privacy consent, WGC support, and D3D11/WARP
+/// availability locally without starting a brain, capturing any frame, or
+/// installing input hooks (#21).
+pub fn check_capture() -> Result<String, String> {
+    init()?;
+    capture::check_capture()
+}
+
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
