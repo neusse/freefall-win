@@ -24,6 +24,86 @@ pub fn stale_monitor_keys(old: &[(isize, [i32; 4])], new: &[(isize, [i32; 4])]) 
     stale
 }
 
+/// Live Windows display layout with optional `HMONITOR` pinning (#25, #26).
+/// Once pinned to `(display_id, hmonitor)`, resolving `display_id` tracks that
+/// exact `HMONITOR` handle across slot shifts and fails closed (`None`) if the
+/// monitor disappears, is replaced by a different handle, or enumeration fails.
+#[derive(Debug, Clone)]
+pub struct MonitorLayout {
+    monitors: Vec<(isize, [i32; 4])>,
+    pinned: Option<(u32, isize)>,
+}
+
+impl MonitorLayout {
+    pub fn new(monitors: Vec<(isize, [i32; 4])>) -> Self {
+        Self { monitors, pinned: None }
+    }
+
+    pub fn monitors(&self) -> &[(isize, [i32; 4])] {
+        &self.monitors
+    }
+
+    /// Pin 1-based `display` to its current `HMONITOR` handle. Returns `false`
+    /// if `display` does not exist in the current layout.
+    pub fn pin_display(&mut self, display: u32) -> bool {
+        let Some((handle, _)) = display
+            .checked_sub(1)
+            .and_then(|i| self.monitors.get(i as usize))
+            .copied()
+        else {
+            return false;
+        };
+        self.pinned = Some((display, handle));
+        true
+    }
+
+    /// Replace the live layout with `fresh` (empty on failed/incomplete
+    /// enumeration — never reusing stale bounds) and return stale stream keys.
+    pub fn update(&mut self, fresh: Vec<(isize, [i32; 4])>) -> Vec<isize> {
+        let mut stale = stale_monitor_keys(&self.monitors, &fresh);
+        if let Some((pinned_id, pinned_handle)) = self.pinned {
+            let old_rect = self.monitors.iter().find(|(h, _)| *h == pinned_handle).map(|(_, r)| *r);
+            let new_rect = fresh.iter().find(|(h, _)| *h == pinned_handle).map(|(_, r)| *r);
+            let key = -(pinned_id as isize);
+            if old_rect == new_rect && new_rect.is_some() {
+                // Pinned monitor's own handle & bounds did not change, even if its slot shifted.
+                stale.retain(|k| *k != key);
+            } else if !stale.contains(&key) {
+                stale.push(key);
+            }
+        }
+        self.monitors = fresh;
+        stale
+    }
+
+    /// Resolve 1-based `display` against the live layout. Pinned displays track
+    /// their exact `HMONITOR` handle regardless of slot shifts.
+    pub fn resolve(&self, display: u32) -> Option<(isize, [i32; 4])> {
+        Self::resolve_in(&self.monitors, self.pinned, display)
+    }
+
+    fn resolve_in(
+        monitors: &[(isize, [i32; 4])],
+        pinned: Option<(u32, isize)>,
+        display: u32,
+    ) -> Option<(isize, [i32; 4])> {
+        if let Some((pinned_id, pinned_handle)) = pinned
+            && display == pinned_id
+        {
+            return monitors.iter().copied().find(|(h, _)| *h == pinned_handle);
+        }
+        display.checked_sub(1).and_then(|i| monitors.get(i as usize)).copied()
+    }
+
+    /// Verify right before returning a grabbed frame that `display` still
+    /// resolves to the exact `(HMONITOR, rect)` planned at the top of the
+    /// capture cycle (#25). Returns `false` if the monitor moved, resized,
+    /// swapped handles, disappeared, or enumeration was empty.
+    pub fn matches_live(&self, display: u32, expected: (isize, [i32; 4]), live: &[(isize, [i32; 4])]) -> bool {
+        !live.is_empty() && Self::resolve_in(live, self.pinned, display) == Some(expected)
+    }
+}
+
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
 pub fn filetime(low: u32, high: u32) -> u64 {
@@ -848,5 +928,78 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+
+    #[test]
+    fn pinned_monitor_tracks_hmonitor_across_slot_shifts_and_fails_closed() {
+        use super::MonitorLayout;
+
+        let mut layout = MonitorLayout::new(vec![m(10, [0, 0, 1920, 1080]), m(20, [1920, 0, 3840, 1080])]);
+        // Pin display 2 -> HMONITOR 20.
+        assert!(layout.pin_display(2));
+        assert_eq!(layout.resolve(2), Some(m(20, [1920, 0, 3840, 1080])));
+
+        // Adding a monitor before slot 2 shifts HMONITOR 20 into slot 3: display 2 still tracks HMONITOR 20.
+        layout.update(vec![
+            m(10, [0, 0, 1920, 1080]),
+            m(15, [-1920, 0, 0, 1080]),
+            m(20, [1920, 200, 3840, 1280]),
+        ]);
+        assert_eq!(layout.resolve(2), Some(m(20, [1920, 200, 3840, 1280])));
+
+        // Removing the primary monitor shifts HMONITOR 20 to slot 1: display 2 still tracks HMONITOR 20.
+        layout.update(vec![m(20, [0, 0, 1920, 1080])]);
+        assert_eq!(layout.resolve(2), Some(m(20, [0, 0, 1920, 1080])));
+
+        // A replacement handle taking slot 2 while HMONITOR 20 is gone must fail closed (None).
+        layout.update(vec![m(10, [0, 0, 1920, 1080]), m(99, [1920, 0, 3840, 1080])]);
+        assert_eq!(layout.resolve(2), None);
+
+        // An empty/failed enumeration must clear live state rather than reusing stale bounds.
+        layout.update(vec![m(20, [0, 0, 1920, 1080])]);
+        assert_eq!(layout.resolve(2), Some(m(20, [0, 0, 1920, 1080])));
+        layout.update(Vec::new());
+        assert_eq!(layout.resolve(2), None);
+        assert_eq!(layout.resolve(1), None);
+    }
+
+    #[test]
+    fn mid_grab_layout_change_discards_frame() {
+        use super::MonitorLayout;
+
+        let mut layout = MonitorLayout::new(vec![m(10, [0, 0, 1920, 1080]), m(20, [1920, 0, 3840, 1080])]);
+        assert!(layout.pin_display(2));
+        let expected = layout.resolve(2).unwrap();
+
+        // Identical live snapshot -> valid.
+        assert!(layout.matches_live(2, expected, &[m(10, [0, 0, 1920, 1080]), m(20, [1920, 0, 3840, 1080])]));
+        // Another monitor added while pinned handle + rect stayed identical -> valid.
+        assert!(layout.matches_live(
+            2,
+            expected,
+            &[
+                m(10, [0, 0, 1920, 1080]),
+                m(15, [-1920, 0, 0, 1080]),
+                m(20, [1920, 0, 3840, 1080]),
+            ]
+        ));
+        // Pinned monitor moved mid-grab -> discard.
+        assert!(!layout.matches_live(
+            2,
+            expected,
+            &[m(10, [0, 0, 1920, 1080]), m(20, [1920, 100, 3840, 1180])]
+        ));
+        // Pinned monitor handle replaced mid-grab -> discard.
+        assert!(!layout.matches_live(2, expected, &[m(10, [0, 0, 1920, 1080]), m(99, [1920, 0, 3840, 1080])]));
+        // Empty / failed post-grab enumeration -> discard.
+        assert!(!layout.matches_live(2, expected, &[]));
+
+        // Unpinned full-screen display: handle or rect change mid-grab -> discard.
+        let unpinned = MonitorLayout::new(vec![m(10, [0, 0, 1920, 1080])]);
+        let exp1 = unpinned.resolve(1).unwrap();
+        assert!(unpinned.matches_live(1, exp1, &[m(10, [0, 0, 1920, 1080])]));
+        assert!(!unpinned.matches_live(1, exp1, &[m(10, [0, 0, 2560, 1440])]));
+        assert!(!unpinned.matches_live(1, exp1, &[m(99, [0, 0, 1920, 1080])]));
+        assert!(!unpinned.matches_live(1, exp1, &[]));
     }
 }
