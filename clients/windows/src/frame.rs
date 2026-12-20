@@ -80,6 +80,21 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    /// Packed 32-bit top-down BGRA bytes from GDI `GetDIBits`, normalized to opaque alpha (#22).
+    pub fn from_gdi_bgra(width: u32, height: u32, mut data: Vec<u8>) -> Result<Bgra, String> {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("capture: GDI frame dimensions overflow")? as usize;
+        if width == 0 || height == 0 || data.len() != expected {
+            return Err("capture: short GDI readback".into());
+        }
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(Bgra { width, height, data })
+    }
+
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -330,6 +345,19 @@ pub fn session_and_privacy_unavailable(session: Option<u32>, consent: PrivacyCon
     None
 }
 
+/// Preflight for opt-in full-screen GDI fallback capture (#22): never bypasses
+/// Private mode, Session 0, or explicit Windows privacy consent denial.
+pub fn gdi_capture_unavailable(session: Option<u32>, consent: PrivacyConsent, is_private: bool) -> Option<String> {
+    if is_private {
+        return Some(
+            "capture: GDI fallback only supports full-screen capture; Private mode requires \
+             per-window Windows.Graphics.Capture"
+                .into(),
+        );
+    }
+    session_and_privacy_unavailable(session, consent)
+}
+
 /// Full preflight for Windows.Graphics.Capture: Session 0, Windows privacy
 /// consent, and `GraphicsCaptureSession::IsSupported` (#21).
 pub fn capture_preflight(
@@ -486,6 +514,29 @@ mod tests {
 
         assert_eq!(capture_preflight(Some(1), PrivacyConsent::Allowed, Ok(true)), None);
         assert_eq!(capture_preflight(Some(1), PrivacyConsent::Unknown, Ok(true)), None);
+    }
+
+    #[test]
+    fn gdi_capture_refuses_private_mode_session_zero_and_privacy_denial() {
+        let priv_err = gdi_capture_unavailable(Some(1), PrivacyConsent::Allowed, true).unwrap();
+        assert!(priv_err.contains("Private mode"), "{priv_err}");
+
+        let s0_err = gdi_capture_unavailable(Some(0), PrivacyConsent::Allowed, false).unwrap();
+        assert!(s0_err.contains("session 0"), "{s0_err}");
+
+        let denied_err = gdi_capture_unavailable(Some(1), PrivacyConsent::Denied, false).unwrap();
+        assert!(denied_err.contains("privacy"), "{denied_err}");
+
+        assert_eq!(gdi_capture_unavailable(Some(1), PrivacyConsent::Allowed, false), None);
+        assert_eq!(gdi_capture_unavailable(Some(1), PrivacyConsent::Unknown, false), None);
+    }
+
+    #[test]
+    fn gdi_bgra_sets_opaque_alpha_and_checks_length() {
+        let img = Bgra::from_gdi_bgra(2, 1, vec![10, 20, 30, 0, 40, 50, 60, 0]).unwrap();
+        assert_eq!(img.data, [10, 20, 30, 255, 40, 50, 60, 255]);
+        assert!(Bgra::from_gdi_bgra(2, 1, vec![0; 4]).is_err());
+        assert!(Bgra::from_gdi_bgra(0, 1, vec![]).is_err());
     }
 
     #[test]

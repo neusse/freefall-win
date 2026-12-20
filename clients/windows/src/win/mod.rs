@@ -57,8 +57,22 @@ pub fn check_capture() -> Result<String, String> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with_capture(target, background, crate::CaptureBackend::Wgc)
+}
+
+/// Like [`backends`], selecting either WGC (default) or opt-in full-screen GDI
+/// fallback capture (`--capture gdi`) (#22).
+pub fn backends_with_capture(
+    target: Option<TargetBinding>,
+    background: bool,
+    capture: crate::CaptureBackend,
+) -> Result<Backends, String> {
+    let capture: Box<dyn freefall_client_core::backend::Capture> = match capture {
+        crate::CaptureBackend::Wgc => Box::new(capture::WinCapture::new(target)?),
+        crate::CaptureBackend::Gdi => Box::new(capture::GdiCapture::new(target)?),
+    };
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture,
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

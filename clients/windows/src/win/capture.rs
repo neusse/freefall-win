@@ -29,7 +29,11 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -652,6 +656,211 @@ impl Capture for WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
+    }
+}
+
+/// Opt-in full-screen GDI fallback capture (`--capture gdi`) for display
+/// drivers that cannot run Windows.Graphics.Capture (#22). Never allowed in
+/// Private mode, Session 0, or when Windows privacy consent denies capture.
+pub struct GdiCapture {
+    jpeg: Jpeg,
+    monitors: Vec<Monitor>,
+}
+
+struct ScreenDc(HDC);
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        // SAFETY: DC came from GetDC(None).
+        unsafe {
+            let _ = ReleaseDC(None, self.0);
+        }
+    }
+}
+
+struct MemDc(HDC);
+impl Drop for MemDc {
+    fn drop(&mut self) {
+        // SAFETY: DC came from CreateCompatibleDC.
+        unsafe {
+            let _ = DeleteDC(self.0);
+        }
+    }
+}
+
+struct Bitmap(HBITMAP);
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: bitmap came from CreateCompatibleBitmap and is deselected before drop.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.0.0));
+        }
+    }
+}
+
+struct SelectedObj {
+    dc: HDC,
+    prev: HGDIOBJ,
+}
+impl Drop for SelectedObj {
+    fn drop(&mut self) {
+        // SAFETY: restores the previous GDI object before bitmap and memory DC drop.
+        unsafe {
+            let _ = SelectObject(self.dc, self.prev);
+        }
+    }
+}
+
+fn gdi_grab_rect(rect: [i32; 4]) -> Result<Bgra, String> {
+    let w = rect[2] - rect[0];
+    let h = rect[3] - rect[1];
+    if w <= 0 || h <= 0 {
+        return Err("capture: empty monitor bounds".into());
+    }
+    // SAFETY: every GDI handle is validated non-null and released via RAII guards
+    // in reverse order (SelectedObj -> Bitmap -> MemDc -> ScreenDc).
+    unsafe {
+        let raw_screen = GetDC(None);
+        if raw_screen.is_invalid() {
+            return Err("capture: GDI GetDC failed".into());
+        }
+        let screen = ScreenDc(raw_screen);
+        let raw_mem = CreateCompatibleDC(Some(screen.0));
+        if raw_mem.is_invalid() {
+            return Err("capture: GDI CreateCompatibleDC failed".into());
+        }
+        let mem = MemDc(raw_mem);
+        let raw_bmp = CreateCompatibleBitmap(screen.0, w, h);
+        if raw_bmp.is_invalid() {
+            return Err("capture: GDI CreateCompatibleBitmap failed".into());
+        }
+        let bmp = Bitmap(raw_bmp);
+        let prev = SelectObject(mem.0, HGDIOBJ(bmp.0.0));
+        if prev.is_invalid() {
+            return Err("capture: GDI SelectObject failed".into());
+        }
+        let _selected = SelectedObj { dc: mem.0, prev };
+        BitBlt(
+            mem.0,
+            0,
+            0,
+            w,
+            h,
+            Some(screen.0),
+            rect[0],
+            rect[1],
+            SRCCOPY | CAPTUREBLT,
+        )
+        .map_err(err("GDI BitBlt"))?;
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        let lines = GetDIBits(
+            mem.0,
+            bmp.0,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            return Err("capture: GDI GetDIBits failed".into());
+        }
+        Bgra::from_gdi_bgra(w as u32, h as u32, buf)
+    }
+}
+
+impl GdiCapture {
+    pub fn new(target: Option<TargetBinding>) -> Result<GdiCapture, String> {
+        let session = read_session_id();
+        let consent = read_privacy_consent();
+        if let Some(why) = frame::gdi_capture_unavailable(session, consent, target.is_some()) {
+            return Err(why);
+        }
+        let monitors = monitors();
+        if monitors.is_empty() {
+            return Err("capture: no monitor".into());
+        }
+        Ok(GdiCapture {
+            jpeg: Jpeg::new()?,
+            monitors,
+        })
+    }
+
+    fn refresh_layout(&mut self) {
+        let fresh = monitors();
+        if !fresh.is_empty() {
+            self.monitors = fresh;
+        }
+    }
+}
+
+impl Capture for GdiCapture {
+    fn refresh(&mut self) {
+        self.refresh_layout();
+    }
+
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| DisplayInfo {
+                id: i as u32 + 1,
+                width_pt: (m.rect[2] - m.rect[0]) as f64,
+                height_pt: (m.rect[3] - m.rect[1]) as f64,
+                scale: 1.0,
+                origin: [m.rect[0] as f64, m.rect[1] as f64],
+            })
+            .collect()
+    }
+
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        let m = self.monitors.get(display.checked_sub(1)? as usize)?;
+        Some([
+            m.rect[0] as f64,
+            m.rect[1] as f64,
+            (m.rect[2] - m.rect[0]) as f64,
+            (m.rect[3] - m.rect[1]) as f64,
+        ])
+    }
+
+    fn windows(&self) -> Vec<WindowInfo> {
+        probe::windows().into_iter().map(|(_, w)| w).collect()
+    }
+
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if plan.keep.is_some() {
+            return Err(
+                "capture: GDI fallback only supports full-screen capture; Private mode requires \
+                 per-window Windows.Graphics.Capture"
+                    .into(),
+            );
+        }
+        self.refresh_layout();
+        let m = *self
+            .monitors
+            .get(display.wrapping_sub(1) as usize)
+            .ok_or("capture: unknown display")?;
+        let raw = gdi_grab_rect(m.rect)?;
+        let cropped = frame::crop(&raw, [m.rect[0] as f64, m.rect[1] as f64], plan.region)?;
+        let fitted = frame::fit(cropped, frame::MAX_EDGE);
+        Ok(Frame {
+            jpeg: self.jpeg.encode(&fitted)?,
+            width: fitted.width,
+            height: fitted.height,
+            owner: None,
+        })
     }
 }
 

@@ -587,6 +587,46 @@ fn check_capture_cli_exits_zero_alone_and_two_with_other_flags() {
     );
 }
 
+/// Regression (#22): `--capture gdi` captures a valid full-screen JPEG frame
+/// matching the same contract as WGC, while refusing Private mode in both the
+/// backend and the CLI (exit code 2).
+#[test]
+fn gdi_full_screen_capture_produces_valid_jpeg_and_refuses_private_mode() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut b = win::backends_with_capture(None, false, freefall_windows::CaptureBackend::Gdi).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let f = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
+    assert_eq!(f.owner, None);
+    assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+    let (w, h, bgr) = decode_jpeg_bgr24(&f.jpeg);
+    assert_eq!((w, h), (f.width, f.height));
+    assert_eq!(bgr.len(), (w * h * 3) as usize);
+
+    // Backend-level fail-closed check for Private mode.
+    let target = TargetBinding { pid: 1, start_time: 1 };
+    let err = win::backends_with_capture(Some(target), false, freefall_windows::CaptureBackend::Gdi)
+        .err()
+        .expect("GDI must refuse Private mode");
+    assert!(err.contains("Private mode"), "{err}");
+
+    // CLI-level refusal: exit code 2.
+    let cli = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        .args(["--capture", "gdi", "--private", "notepad"])
+        .output()
+        .expect("run freefall-windows --capture gdi --private notepad");
+    assert_eq!(cli.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(
+        stderr.contains("--capture gdi") && stderr.contains("Private mode"),
+        "{stderr:?}"
+    );
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
