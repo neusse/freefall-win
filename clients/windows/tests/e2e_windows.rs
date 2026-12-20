@@ -877,6 +877,120 @@ fn background_typing_delivers_text_to_unfocused_fixture_edit_control() {
     assert_eq!(pressed, "pressed name=bg-typed-ok");
 }
 
+/// Regression (#38): Background UIA SetValue and Invoke must not steal
+/// foreground focus from another window.
+#[test]
+fn background_uia_actions_do_not_steal_foreground_focus() {
+    if !enabled() {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOW, SetForegroundWindow,
+        ShowWindow, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    struct ForegroundGuard(HWND);
+    impl Drop for ForegroundGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    // Create and activate a non-target foreground window off to the side.
+    let _fg_window = unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Foreground"),
+            WS_POPUP | WS_VISIBLE,
+            20,
+            20,
+            80,
+            40,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let cur_fg = GetForegroundWindow();
+        let fg_tid = if !cur_fg.0.is_null() {
+            GetWindowThreadProcessId(cur_fg, None)
+        } else {
+            0
+        };
+        let my_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(my_tid, fg_tid, false);
+        }
+        ForegroundGuard(hwnd)
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let before_fg = unsafe { GetForegroundWindow() };
+    assert_ne!(
+        win::probe::pid_of(before_fg),
+        target.pid,
+        "fixture should not hold foreground focus before Background UIA actions"
+    );
+
+    let mut b = win::backends(Some(target), true).unwrap();
+    let rect = win::probe::windows()
+        .into_iter()
+        .find(|(_, w)| w.owner.pid == target.pid)
+        .expect("fixture window")
+        .1
+        .rect;
+    let frame = [rect[2].round() as u32, rect[3].round() as u32];
+    let tree = b.ax.tree(target, rect, frame).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, frame);
+    let field = table.iter().find(|e| e.role == "field").expect("Name field");
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .expect("Press me button");
+
+    assert_eq!(
+        b.ax.act(target, field, &AxAction::Insert("no-steal".into())).unwrap(),
+        "ax-value"
+    );
+    assert_eq!(b.ax.act(target, button, &AxAction::Press).unwrap(), "ax-press");
+
+    let pressed = fx
+        .out
+        .recv_timeout(Duration::from_secs(3))
+        .expect("fixture saw no press");
+    assert_eq!(pressed, "pressed name=no-steal");
+
+    let after_fg = unsafe { GetForegroundWindow() };
+    assert_ne!(
+        win::probe::pid_of(after_fg),
+        target.pid,
+        "Background UIA actions stole foreground focus onto the fixture"
+    );
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
