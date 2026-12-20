@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{Capture, Frame};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession, IDirect3D11CaptureFramePoolStatics2,
+    IGraphicsCaptureSessionStatics,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -44,6 +47,80 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
+}
+
+// Activate WinRT capture statics freshly via `windows::core::factory` instead
+// of the generated static methods (`GraphicsCaptureSession::IsSupported()`,
+// `Direct3D11CaptureFramePool::CreateFreeThreaded(...)`), which use windows-rs's
+// process-wide `FactoryCache` and fault with 0xc0000005 when reused across
+// threads under MTA. Also pin `GraphicsCapture.dll` from System32 once so
+// Windows cannot unload it while its background capture worker thread is still
+// active (see #19 / upstream #1512).
+static PINNED_CAPTURE_DLL: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn pin_capture_dll() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::core::w;
+
+    if !PINNED_CAPTURE_DLL.load(Ordering::Acquire).is_null() {
+        return Ok(());
+    }
+    // SAFETY: static NUL-terminated DLL name searched strictly in System32.
+    let module = unsafe { LoadLibraryExW(w!("GraphicsCapture.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        .map_err(err("GraphicsCapture.dll"))?;
+    if PINNED_CAPTURE_DLL
+        .compare_exchange(std::ptr::null_mut(), module.0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Another thread pinned it first; release our extra refcount.
+        // SAFETY: `module` was just returned by `LoadLibraryExW` above.
+        let _ = unsafe { FreeLibrary(module) };
+    }
+    Ok(())
+}
+
+fn format_winrt_err(e: windows::core::Error) -> String {
+    format!("{} ({:#010x})", e.message(), e.code().0)
+}
+
+fn is_supported() -> Result<bool, String> {
+    let statics: IGraphicsCaptureSessionStatics =
+        windows::core::factory::<GraphicsCaptureSession, IGraphicsCaptureSessionStatics>().map_err(format_winrt_err)?;
+    let mut supported = false;
+    // SAFETY: valid statics COM interface pointer and out pointer to a local bool.
+    unsafe { (Interface::vtable(&statics).IsSupported)(Interface::as_raw(&statics), &mut supported) }
+        .ok()
+        .map_err(format_winrt_err)?;
+    Ok(supported)
+}
+
+fn create_free_threaded(
+    device: &IDirect3DDevice,
+    format: DirectXPixelFormat,
+    buffers: i32,
+    size: SizeInt32,
+) -> Result<Direct3D11CaptureFramePool, String> {
+    let statics: IDirect3D11CaptureFramePoolStatics2 =
+        windows::core::factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>()
+            .map_err(err("frame pool statics"))?;
+    let mut pool: Option<Direct3D11CaptureFramePool> = None;
+    // SAFETY: valid statics interface, device pointer, and out pointer to an Option.
+    unsafe {
+        (Interface::vtable(&statics).CreateFreeThreaded)(
+            Interface::as_raw(&statics),
+            Interface::as_raw(device),
+            format,
+            buffers,
+            size,
+            &mut pool as *mut _ as *mut _,
+        )
+    }
+    .ok()
+    .map_err(err("frame pool"))?;
+    pool.ok_or_else(|| "capture: no frame pool".into())
 }
 
 struct D3d {
@@ -138,8 +215,7 @@ struct Stream {
 impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
-        let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
+        let pool = create_free_threaded(&d3d.winrt, FORMAT, 2, size)?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
@@ -257,13 +333,13 @@ pub struct WinCapture {
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        pin_capture_dll()?;
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
             .ok()
             .map(|_| session);
-        let supported =
-            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
+        let supported = is_supported();
         if let Some(why) = frame::capture_unavailable(session, supported) {
             return Err(why);
         }

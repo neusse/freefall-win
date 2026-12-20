@@ -10,21 +10,24 @@ pub mod probe;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
 
-/// Once per process, on the thread that runs the session: per-monitor DPI
-/// awareness (every coordinate is a physical pixel) and a COM apartment.
+/// Once per session thread: per-monitor DPI awareness (every coordinate is a
+/// physical pixel) and a WinRT multithreaded apartment. Tolerates repeated
+/// calls and threads that already initialized an STA apartment.
 pub fn init() -> Result<(), String> {
-    // SAFETY: process-wide settings, called before any window or COM object.
+    // SAFETY: process-wide DPI setting and thread-local WinRT init.
     unsafe {
         // Fails when already set (by a manifest): fine either way.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if hr.is_err() {
-            return Err(format!("COM: {}", windows::core::Error::from(hr)));
+        match RoInitialize(RO_INIT_MULTITHREADED) {
+            Ok(()) => {}
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => {}
+            Err(e) => return Err(format!("WinRT: {e}")),
         }
     }
     Ok(())
