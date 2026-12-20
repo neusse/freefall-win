@@ -149,6 +149,211 @@ fn buffered_frame_before_click_is_never_reported_as_captured_after_click() {
 }
 
 #[test]
+fn temporary_monitor_disconnect_refuses_frame_and_recovers() {
+    // Regression (#24): losing the selected display mid-run logs a refused
+    // frame (UnknownDisplay) and sends nothing rather than aborting the
+    // session, then resumes capturing once the display returns.
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Pluggable {
+        inner: fakes::FakeCapture,
+        os: Rc<Cell<Option<[f64; 4]>>>,
+        live: Option<[f64; 4]>,
+    }
+
+    impl Capture for Pluggable {
+        fn refresh(&mut self) {
+            self.live = self.os.get();
+        }
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.live
+                .map(|b| DisplayInfo {
+                    id: 1,
+                    width_pt: b[2],
+                    height_pt: b[3],
+                    scale: 1.0,
+                    origin: [b[0], b[1]],
+                })
+                .into_iter()
+                .collect()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some(self.live).flatten()
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            Vec::new()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    let os = Rc::new(Cell::new(Some([0.0, 0.0, 1280.0, 800.0])));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(None);
+    backends.capture = Box::new(Pluggable {
+        inner: fakes::FakeCapture::new(),
+        os: os.clone(),
+        live: Some([0.0, 0.0, 1280.0, 800.0]),
+    });
+    let mut c = Client::new(ClientConfig::new("freefall-windows/0.3"), client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+
+    // Monitor unplugs / lid closes: capture_once must survive without Err.
+    os.set(None);
+    assert!(!c.capture_once().unwrap(), "must return Ok(false) while disconnected");
+    assert!(brain.idle(), "no frame sent while display is gone");
+    assert!(
+        c.log.iter().any(|l| l.contains("UnknownDisplay")),
+        "expected UnknownDisplay refusal in log: {:?}",
+        c.log
+    );
+
+    // Monitor returns at a new origin: capture resumes automatically.
+    os.set(Some([1920.0, 0.0, 1280.0, 800.0]));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    assert_eq!(brain.expect("media.frame.meta")["seq"], 2);
+}
+
+#[test]
+fn pointer_actions_refused_with_stale_target_after_display_move_while_release_and_keys_succeed() {
+    // Regression (#24): once a display moves or vanishes, pointer actions
+    // referencing an earlier frame must fail with `stale_target` and post
+    // nothing, while key actions, `release`, and `release all` still succeed
+    // so held inputs are never stranded.
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Movable {
+        inner: fakes::FakeCapture,
+        os: Rc<Cell<Option<[f64; 4]>>>,
+        live: Option<[f64; 4]>,
+    }
+
+    impl Capture for Movable {
+        fn refresh(&mut self) {
+            self.live = self.os.get();
+        }
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.live
+                .map(|b| DisplayInfo {
+                    id: 1,
+                    width_pt: b[2],
+                    height_pt: b[3],
+                    scale: 1.0,
+                    origin: [b[0], b[1]],
+                })
+                .into_iter()
+                .collect()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some(self.live).flatten()
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            Vec::new()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    let os = Rc::new(Cell::new(Some([0.0, 0.0, 1280.0, 800.0])));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, h) = fakes::backends(None);
+    backends.capture = Box::new(Movable {
+        inner: fakes::FakeCapture::new(),
+        os: os.clone(),
+        live: Some([0.0, 0.0, 1280.0, 800.0]),
+    });
+    let mut cfg = ClientConfig::new("freefall-windows/0.3");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+
+    // Capture frame 1 at [0, 0, 1280, 800] and hold a key.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let hold_res = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "h1", "line": "hold shift", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(hold_res[0]["ok"], true);
+    let posted_before_move = h.posted.borrow().len();
+
+    // Display moves to a new origin before pointer commands referencing frame 1 arrive.
+    os.set(Some([1920.0, 0.0, 1280.0, 800.0]));
+    let ptr_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "p1", "line": "move 100 100", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "p2", "line": "click 100 100", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "p3", "line": "double 100 100", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "p4", "line": "drag 100 100 200 200", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "p5", "line": "scroll 100 100 0 -120", "frame_seq": 1, "mode": "drive"},
+        ]),
+    );
+    for r in &ptr_res {
+        assert_eq!(r["ok"], false, "pointer command must fail after display move: {r}");
+        assert_eq!(r["error"], "stale_target", "expected stale_target: {r}");
+    }
+    assert_eq!(
+        h.posted.borrow().len(),
+        posted_before_move,
+        "stale pointer commands must post nothing"
+    );
+
+    // Key actions, `release <key>`, and `release all` must remain unblocked.
+    let key_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "k1", "line": "press return", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "k2", "line": "release shift", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "k3", "line": "hold ctrl", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "k4", "line": "release all", "frame_seq": 1, "mode": "drive"},
+        ]),
+    );
+    for r in &key_res {
+        assert_eq!(r["ok"], true, "key/release command must stay unblocked: {r}");
+    }
+    assert!(h.held.borrow().names().is_empty(), "held keys must be released");
+
+    // Display disappears completely: pointer actions still fail with stale_target, release all still succeeds.
+    os.set(None);
+    let gone_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "g1", "line": "click 100 100", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "g2", "line": "release all", "frame_seq": 1, "mode": "drive"},
+        ]),
+    );
+    assert_eq!(gone_res[0]["ok"], false);
+    assert_eq!(gone_res[0]["error"], "stale_target");
+    assert_eq!(gone_res[1]["ok"], true);
+}
+
+#[test]
 fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());

@@ -97,6 +97,14 @@ struct InputRefusal {
     hint: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct KeptFrame {
+    seq: u32,
+    mapping: Mapping,
+    display: u32,
+    display_bounds: [f64; 4],
+}
+
 /// Only attribute refusals when the plan identifies exactly one input family.
 fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     let (mut pointer, mut keys) = (false, false);
@@ -127,7 +135,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
-    frames: VecDeque<(u32, Mapping)>,
+    frames: VecDeque<KeptFrame>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -299,7 +307,10 @@ impl<T: Transport> Client<T> {
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         let display = self.cfg.scope.display();
-        let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
+        let Some(bounds) = self.b.capture.display_bounds(display) else {
+            self.log.push("no frame: UnknownDisplay".into());
+            return Ok(false);
+        };
         let windows = self.b.capture.windows();
         let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
@@ -343,13 +354,15 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        self.frames.push_back((
+        self.frames.push_back(KeptFrame {
             seq,
-            Mapping {
+            mapping: Mapping {
                 region: plan.region,
                 frame: size,
             },
-        ));
+            display,
+            display_bounds: bounds,
+        });
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
@@ -447,7 +460,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                let (elements, frame) = match (self.binding(), self.frames.back().map(|f| f.mapping)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
@@ -553,13 +566,19 @@ impl<T: Transport> Client<T> {
             return self.open(target);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
+        let kept = self
             .frames
             .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
+            .find(|f| f.seq == seq)
+            .copied()
             .ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
+        if line.point().is_some() {
+            self.b.capture.refresh();
+            if self.b.capture.display_bounds(kept.display) != Some(kept.display_bounds) {
+                return Err("stale_target".into());
+            }
+        }
+        let events = plan::plan(&line, &kept.mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -666,7 +685,7 @@ impl<T: Transport> Client<T> {
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        let m = self.frames.back().map(|f| f.mapping).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
