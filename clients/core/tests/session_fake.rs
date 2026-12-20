@@ -1024,6 +1024,40 @@ fn background_mode_never_takes_over_but_esc_twice_still_stops() {
 }
 
 #[test]
+fn dry_run_mode_never_takes_over_on_user_input_but_esc_twice_still_stops() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    let move_ev = UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t: 1.0,
+    };
+    let key_ev = UserEvent {
+        kind: UserEventKind::KeyDown { escape: false },
+        tag: 0,
+        t: 1.1,
+    };
+    c.set_user_monitor(monitor(vec![vec![move_ev], vec![CLICK], vec![key_ev]]));
+    let dr = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "dry-run"});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([dr("c1", "click 10 10"), dr("c2", "type hi"), dr("c3", "click 20 20")]),
+    );
+    assert!(
+        r.iter()
+            .all(|r| r["ok"] == json!(true) && r["observed"]["via"] == json!("dry-run")),
+        "dry-run posts zero OS input so user input must not interrupt it: {r:?}"
+    );
+    assert!(h.posted.borrow().is_empty(), "dry-run must never post OS input");
+    assert!(brain.idle(), "no computer.input.nack should be sent during dry-run");
+    c.set_user_monitor(monitor(vec![vec![esc(2.0), esc(2.2)]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+}
+
+#[test]
 fn a_failed_post_releases_and_so_do_release_all_and_exit() {
     let (mut c, mut brain, h) = drive_session();
     // Windows cuts the post short after the first event of `press control+c`.
