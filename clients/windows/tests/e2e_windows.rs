@@ -326,6 +326,54 @@ fn full_screen_capture_sends_the_primary_display() {
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
 }
 
+/// Regression (#19): opening and grabbing Windows Graphics Capture across two
+/// separate threads (and tearing down the first session before opening the
+/// second) must not fault with 0xc0000005.
+#[test]
+fn capture_opens_on_a_second_thread() {
+    if !enabled() {
+        return;
+    }
+    let open_and_grab = || {
+        std::thread::spawn(|| {
+            win::init().unwrap();
+            let mut b = win::backends(None, false).unwrap();
+            let bounds = b.capture.display_bounds(1).unwrap();
+            let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+            let f = b.capture.grab(1, &plan).unwrap();
+            assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
+        })
+    };
+    open_and_grab().join().unwrap();
+    open_and_grab().join().unwrap();
+}
+
+/// Regression (#19): win::init() must succeed idempotently on repeated calls
+/// and on a thread that already initialized a single-threaded apartment (STA).
+#[test]
+fn win_init_tolerates_repeat_and_existing_sta_apartment() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    std::thread::spawn(|| {
+        win::init().unwrap();
+        win::init().unwrap();
+    })
+    .join()
+    .unwrap();
+
+    std::thread::spawn(|| {
+        // SAFETY: balanced with CoUninitialize below on this fresh thread.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let res = win::init();
+        unsafe { CoUninitialize() };
+        res.unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
