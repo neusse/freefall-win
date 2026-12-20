@@ -284,44 +284,110 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
     !want.is_empty() && stem.eq_ignore_ascii_case(want)
 }
 
-/// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
-/// of a pid (QueryFullProcessImageNameW).
+/// Process elevation level as inspected from its Windows access token (#40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elevation {
+    Standard,
+    Elevated,
+    /// Opening the target token returned `ERROR_ACCESS_DENIED`, which Windows
+    /// returns when a standard (medium-IL) process inspects an elevated
+    /// (high-IL / Administrator) or protected process.
+    AccessDenied,
+    Unknown,
+}
+
+/// Fail with a clear Windows UIPI / Administrator diagnostic when a
+/// non-elevated client attempts to target an elevated process (#40).
+pub fn check_elevation(self_elev: Elevation, target_elev: Elevation, target_label: &str) -> Result<(), String> {
+    if self_elev == Elevation::Standard && matches!(target_elev, Elevation::Elevated | Elevation::AccessDenied) {
+        return Err(format!(
+            "target {target_label:?} is running elevated (Administrator / higher integrity) while \
+             freefall-windows is not elevated; Windows UIPI blocks input to elevated windows. \
+             Run freefall-windows as Administrator or run the target app without elevation"
+        ));
+    }
+    Ok(())
+}
+
+/// Parsed `--private` target selector (#40): either an exact `pid:N` or an
+/// executable name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSpec<'a> {
+    Pid(u32),
+    Name(&'a str),
+}
+
+/// Parse `--private TARGET`: `pid:N` (case-insensitive prefix) targets a
+/// specific process ID; anything else matches by executable name.
+pub fn parse_target_spec(spec: &str) -> Result<TargetSpec<'_>, String> {
+    if let Some(rest) = spec
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("pid:"))
+        .map(|_| &spec[4..])
+    {
+        let pid: u32 = rest
+            .parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("--private pid:N expects a positive numeric process ID, got {spec:?}"))?;
+        return Ok(TargetSpec::Pid(pid));
+    }
+    Ok(TargetSpec::Name(spec))
+}
+
+/// Pick the app instance for `--private TARGET`: either an exact `pid:N` or
+/// the process of the topmost visible window whose executable matches. `image`
+/// answers the image path of a pid (QueryFullProcessImageNameW).
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
     name: &str,
     image: &dyn Fn(u32) -> Option<String>,
 ) -> Result<TargetBinding, String> {
-    if let Some(refused) = refusal(name) {
-        return Err(refused);
-    }
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
-                     Terminal shows it inside a window whose tabs can hold other programs. Start it in \
-                     a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
+    match parse_target_spec(name)? {
+        TargetSpec::Pid(pid) => {
+            if let Some(refused) = image(pid).as_deref().and_then(refusal) {
+                return Err(refused);
             }
-        })
+            windows
+                .iter()
+                .filter(|(_, w)| w.on_screen)
+                .find(|(_, w)| w.owner.pid == pid)
+                .map(|(_, w)| w.owner)
+                .ok_or_else(|| format!("no visible on-screen window for process pid:{pid}"))
+        }
+        TargetSpec::Name(name) => {
+            if let Some(refused) = refusal(name) {
+                return Err(refused);
+            }
+            windows
+                .iter()
+                .filter(|(_, w)| w.on_screen)
+                .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
+                .map(|(_, w)| w.owner)
+                .ok_or_else(|| {
+                    let missing = format!("no visible window of an app named {name:?}; start it first");
+                    // Windows Terminal draws cmd, PowerShell and every other console
+                    // program it hosts, so those have no window of their own and
+                    // `--private cmd` finds nothing (public #919). Binding Windows
+                    // Terminal instead would share every Terminal window and every
+                    // tab, other programs' included, so Private mode never does that
+                    // and the hint does not suggest it.
+                    let terminal = windows
+                        .iter()
+                        .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+                    if terminal && !exe_matches(name, TERMINAL) {
+                        let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+                        format!(
+                            "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+                             Terminal shows it inside a window whose tabs can hold other programs. Start it in \
+                             a console window of its own (conhost.exe {stem}) and try again"
+                        )
+                    } else {
+                        missing
+                    }
+                })
+        }
+    }
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -372,10 +438,39 @@ pub fn find_target_in(
     image: &dyn Fn(u32) -> Option<String>,
     title: &dyn Fn(isize) -> String,
 ) -> Result<TargetBinding, String> {
-    if let Some(refused) = refusal(name) {
-        return Err(refused);
+    let spec = parse_target_spec(name)?;
+    let wants_explorer = matches!(spec, TargetSpec::Name(n) if exe_matches("explorer.exe", n));
+    match spec {
+        TargetSpec::Pid(pid) => {
+            if let Some(refused) = image(pid).as_deref().and_then(refusal) {
+                return Err(refused);
+            }
+            if start_time(pid).is_none() {
+                return Err(format!("process pid:{pid} is not running or cannot be inspected"));
+            }
+        }
+        TargetSpec::Name(n) => {
+            if let Some(refused) = refusal(n) {
+                return Err(refused);
+            }
+        }
     }
-    find_target(&window_infos(raws, start_time), name, image).map_err(|missing| {
+    // Filter out desktop and taskbar shell windows before target matching (#40);
+    // for `--private explorer`, require an open File Explorer folder window.
+    let candidates: Vec<RawWindow> = raws
+        .iter()
+        .filter(|w| !is_shell_window(&w.class))
+        .filter(|w| !wants_explorer || FOLDER_CLASSES.contains(&w.class.as_str()))
+        .cloned()
+        .collect();
+    find_target(&window_infos(&candidates, start_time), name, image).map_err(|missing| {
+        let missing = if wants_explorer {
+            "no open File Explorer folder window found (desktop and taskbar windows are ignored); \
+             open a folder window first"
+                .to_string()
+        } else {
+            missing
+        };
         let lines = considered(raws, start_time, image, title);
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
@@ -409,6 +504,8 @@ fn considered(
                 .unwrap_or_else(|| "(process not readable)".to_string());
             let state = if start_time(pid).is_none() {
                 "process not readable, so never matched"
+            } else if is_shell_window(&w.class) {
+                "desktop/taskbar shell window (ignored)"
             } else if w.class == FRAME_HOST_CLASS && w.frame_host && pid == w.pid {
                 "Store app frame whose app was not found (suspended or starting)"
             } else if w.cloaked {
@@ -887,6 +984,92 @@ mod tests {
         assert_eq!(window_at_point(&windows, target, 600.0, 200.0), None);
         assert_eq!(window_at_point(&windows, target, 200.0, 500.0), None);
     }
+
+    #[test]
+    fn pid_target_binds_exact_process_rejects_invalid_and_refused_hosts() {
+        let mk = |hwnd, pid, class: &str, frame_host, hosted| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds: [0, 0, 800, 600],
+            class: class.into(),
+            frame_host,
+            hosted,
+            ..Default::default()
+        };
+        let raws = vec![
+            mk(1, 100, "Notepad", false, vec![]),
+            mk(2, 200, "Notepad", false, vec![]),
+            mk(3, 300, "CASCADIA_HOSTING_WINDOW_CLASS", false, vec![]),
+            mk(4, 400, FRAME_HOST_CLASS, true, vec![]),
+            mk(
+                5,
+                400,
+                FRAME_HOST_CLASS,
+                true,
+                vec![(CORE_WINDOW_CLASS.into(), 500, 50)],
+            ),
+        ];
+        let start = |pid: u32| (pid <= 500).then_some(pid as u64 * 10);
+        let image = |pid: u32| -> Option<String> {
+            Some(
+                match pid {
+                    100 | 200 => r"C:\Windows\notepad.exe",
+                    300 => r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+                    400 => r"C:\Windows\System32\ApplicationFrameHost.exe",
+                    500 => r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe",
+                    _ => return None,
+                }
+                .into(),
+            )
+        };
+        let title = |_: isize| String::new();
+
+        // Exact PID picks the second Notepad instance, not the topmost one.
+        assert_eq!(
+            find_target_in(&raws, "pid:200", &start, &image, &title).unwrap(),
+            TargetBinding {
+                pid: 200,
+                start_time: 2000,
+            }
+        );
+        // Case-insensitive PID: binds a Store app through its CoreWindow.
+        assert_eq!(
+            find_target_in(&raws, "PID:500", &start, &image, &title).unwrap(),
+            TargetBinding {
+                pid: 500,
+                start_time: 5000,
+            }
+        );
+        // Invalid pid:N syntax is rejected immediately.
+        for bad in ["pid:0", "pid:", "pid:abc", "pid:-5"] {
+            let err = find_target_in(&raws, bad, &start, &image, &title).unwrap_err();
+            assert!(err.contains("positive numeric"), "{bad}: {err}");
+        }
+        // Exited / missing PID reports clearly.
+        let missing = find_target_in(&raws, "pid:9999", &start, &image, &title).unwrap_err();
+        assert!(missing.contains("9999"), "{missing}");
+        // WindowsTerminal and ApplicationFrameHost cannot be bypassed via pid:N.
+        let term = find_target_in(&raws, "pid:300", &start, &image, &title).unwrap_err();
+        assert!(term.contains("cannot share Windows Terminal"), "{term}");
+        let host = find_target_in(&raws, "pid:400", &start, &image, &title).unwrap_err();
+        assert!(host.contains("cannot share ApplicationFrameHost"), "{host}");
+    }
+
+    #[test]
+    fn elevated_target_rejected_when_client_is_standard_with_uipi_diagnostic() {
+        for blocked in [Elevation::Elevated, Elevation::AccessDenied] {
+            let err = check_elevation(Elevation::Standard, blocked, "pid:777").unwrap_err();
+            assert!(err.contains("UIPI"), "{blocked:?}: {err}");
+            assert!(err.contains("Administrator"), "{blocked:?}: {err}");
+            assert!(err.contains("pid:777"), "{blocked:?}: {err}");
+        }
+        assert!(check_elevation(Elevation::Standard, Elevation::Standard, "notepad").is_ok());
+        assert!(check_elevation(Elevation::Elevated, Elevation::Elevated, "notepad").is_ok());
+        assert!(check_elevation(Elevation::Elevated, Elevation::Standard, "notepad").is_ok());
+        assert!(check_elevation(Elevation::Unknown, Elevation::Elevated, "notepad").is_ok());
+        assert!(check_elevation(Elevation::Standard, Elevation::Unknown, "notepad").is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -958,6 +1141,60 @@ mod shell_tests {
         let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
         assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn explorer_target_ignores_shell_windows_and_requires_folder_window() {
+        use super::{RawWindow, find_target_in};
+        use freefall_client_core::privacy::TargetBinding;
+
+        let mk = |hwnd, pid, class: &str| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds: [0, 0, 1920, 1080],
+            class: class.into(),
+            ..Default::default()
+        };
+        let shell_only = vec![
+            mk(1, 10, "Progman"),
+            mk(2, 10, "WorkerW"),
+            mk(3, 10, "Shell_TrayWnd"),
+            mk(4, 10, "Shell_SecondaryTrayWnd"),
+            mk(5, 10, "#32769"),
+        ];
+        let start = |pid: u32| (pid == 10 || pid == 20).then_some(pid as u64 * 100);
+        let image = |pid: u32| (pid == 10 || pid == 20).then(|| r"C:\Windows\explorer.exe".to_string());
+        let title = |_: isize| String::new();
+
+        // No folder window open: --private explorer must refuse instead of binding desktop/taskbar.
+        let err = find_target_in(&shell_only, "explorer", &start, &image, &title).unwrap_err();
+        assert!(err.contains("File Explorer folder window"), "{err}");
+        assert!(err.contains("shell window (ignored)"), "{err}");
+        // Targeting the shell-only PID directly must also refuse to bind desktop/taskbar windows.
+        assert!(find_target_in(&shell_only, "pid:10", &start, &image, &title).is_err());
+
+        // With an open folder window in a second explorer.exe process (PID 20), bind PID 20 (not shell PID 10).
+        let mut with_separate_folder = shell_only.clone();
+        with_separate_folder.push(mk(6, 20, "CabinetWClass"));
+        assert_eq!(
+            find_target_in(&with_separate_folder, "explorer", &start, &image, &title).unwrap(),
+            TargetBinding {
+                pid: 20,
+                start_time: 2000,
+            }
+        );
+
+        // Single-process Explorer (shell windows + CabinetWClass on PID 10) binds PID 10.
+        let mut with_same_pid_folder = shell_only;
+        with_same_pid_folder.push(mk(7, 10, "ExploreWClass"));
+        assert_eq!(
+            find_target_in(&with_same_pid_folder, "explorer.exe", &start, &image, &title).unwrap(),
+            TargetBinding {
+                pid: 10,
+                start_time: 1000,
+            }
+        );
     }
 }
 

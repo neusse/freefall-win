@@ -1091,3 +1091,52 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+#[test]
+fn private_pid_target_and_pre_brain_validation_cli() {
+    if !enabled() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_freefall-windows");
+
+    // Invalid pid:0 fails locally before ever attempting to reach or spawn a brain.
+    let bad_pid = Command::new(bin)
+        .args(["--brain", "ws://127.0.0.1:1", "--private", "pid:0", "--text", "hi"])
+        .output()
+        .unwrap();
+    assert!(!bad_pid.status.success());
+    let stderr = String::from_utf8_lossy(&bad_pid.stderr);
+    assert!(stderr.contains("positive numeric"), "stderr={stderr}");
+    assert!(!stderr.contains("cannot reach the brain"), "stderr={stderr}");
+
+    // Missing app fails locally before ever attempting to reach or spawn a brain.
+    let missing = Command::new(bin)
+        .args([
+            "--brain",
+            "ws://127.0.0.1:1",
+            "--private",
+            "FreefallMissingApp99999",
+            "--text",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("no visible window"), "stderr={stderr}");
+    assert!(!stderr.contains("cannot reach the brain"), "stderr={stderr}");
+
+    // Real running fixture binds cleanly by exact pid:N.
+    win::init().unwrap();
+    let fx = fixture();
+    let spec = format!("pid:{}", fx.pid);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target(&spec) {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+}

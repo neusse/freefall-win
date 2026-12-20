@@ -5,11 +5,14 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
@@ -69,6 +72,52 @@ pub fn start_time(pid: u32) -> Option<u64> {
 pub fn memo_start_time() -> impl Fn(u32) -> Option<u64> {
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     move |pid| *seen.borrow_mut().entry(pid).or_insert_with(|| start_time(pid))
+}
+
+/// Inspect a process's elevation level via `OpenProcessToken` + `TokenElevation` (#40).
+pub fn elevation(pid: u32) -> winlist::Elevation {
+    if pid == 0 {
+        return winlist::Elevation::Unknown;
+    }
+    // SAFETY: query-only process open; handle owned by `Process`.
+    let p = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => Process(h),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return winlist::Elevation::AccessDenied,
+        Err(_) => return winlist::Elevation::Unknown,
+    };
+    let mut tok = HANDLE::default();
+    // SAFETY: query-only token open on a process handle we own.
+    if let Err(e) = unsafe { OpenProcessToken(p.0, TOKEN_QUERY, &mut tok) } {
+        return if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            winlist::Elevation::AccessDenied
+        } else {
+            winlist::Elevation::Unknown
+        };
+    }
+    let tok = Process(tok);
+    let mut info = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    // SAFETY: `info` is a valid `TOKEN_ELEVATION` buffer for the duration of the call.
+    let ok = unsafe {
+        GetTokenInformation(
+            tok.0,
+            TokenElevation,
+            Some(&mut info as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    match ok {
+        Ok(()) if info.TokenIsElevated != 0 => winlist::Elevation::Elevated,
+        Ok(()) => winlist::Elevation::Standard,
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => winlist::Elevation::AccessDenied,
+        Err(_) => winlist::Elevation::Unknown,
+    }
+}
+
+/// Inspect our own process's elevation level (#40).
+pub fn self_elevation() -> winlist::Elevation {
+    elevation(std::process::id())
 }
 
 /// Full image path of a process (for `--private NAME`).
@@ -233,6 +282,14 @@ mod tests {
         // the exited process must answer None anyway. (From public #75.)
         assert_eq!(start_time(pid), None);
         assert_eq!(start_time(0), None);
+        assert!(
+            matches!(
+                self_elevation(),
+                winlist::Elevation::Standard | winlist::Elevation::Elevated
+            ),
+            "own process token elevation should be readable: {:?}",
+            self_elevation()
+        );
     }
 
     #[test]

@@ -37,13 +37,15 @@ pub fn init() -> Result<(), String> {
 /// window whose executable is NAME.exe (a Store app's through its frame).
 /// When none matches, the error lists the windows that were considered.
 pub fn find_target(name: &str) -> Result<TargetBinding, String> {
-    winlist::find_target_in(
+    let target = winlist::find_target_in(
         &probe::raw_windows(),
         name,
         &probe::memo_start_time(),
         &probe::image_path,
         &probe::title,
-    )
+    )?;
+    winlist::check_elevation(probe::self_elevation(), probe::elevation(target.pid), name)?;
+    Ok(target)
 }
 
 /// Enumerate connected displays locally (DPI-aware physical pixels) without
