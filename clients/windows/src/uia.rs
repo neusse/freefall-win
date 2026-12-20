@@ -266,13 +266,13 @@ impl UiaAct {
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
-/// Background mode the client must not steal foreground focus (#747), so
-/// actions whose whole point is focusing are refused with a recoverable
-/// `background_focus` error the planner can work around (invoke by
-/// coordinate, or switch modes). Invoke/SetValue still run: refusing
-/// them would break background element work entirely, and whether the
-/// target window incidentally activates is the app's doing, reported
-/// honestly in the issue thread for the maintainer's call.
+/// Background mode the client must not steal foreground focus (#38), so
+/// actions whose whole point is focusing (plus `LegacyIAccessible`
+/// `DoDefaultAction`, which frequently activates the host window) are refused
+/// with a recoverable `background_focus` error the planner can work around
+/// (invoke by coordinate, or switch modes). Modern patterns (`Invoke`,
+/// `Toggle`, `Select`, `Expand`, `SetValue`) still run, with Win32
+/// non-activating paths and a foreground-restore guard in `win::ax`.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
     if e.is_password {
         return Err("bad_command: secure text fields are never read or typed by element".into());
@@ -299,6 +299,13 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         // "press #N" on a text field focuses it (the planner prompt says so).
         AxAction::Press if field => UiaAct::Focus,
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
+        AxAction::Press if p.default_action && background => {
+            return Err(
+                "background_focus: LegacyIAccessible default action may steal foreground focus in Background mode; \
+                 use coordinates or Drive mode"
+                    .into(),
+            );
+        }
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
         AxAction::Insert(text) if p.value => {
@@ -307,6 +314,12 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
         }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
     })
+}
+
+/// Whether a Background UIA action stole foreground focus from a different
+/// non-target window onto the bound target (#38).
+pub fn foreground_stolen(before: isize, after: isize, before_was_target: bool, after_is_target: bool) -> bool {
+    before != 0 && !before_was_target && after != before && after_is_target
 }
 
 #[cfg(test)]
@@ -619,5 +632,35 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn background_refuses_legacy_default_action_and_detects_foreground_hijack() {
+        let legacy = UiaElement {
+            control_type: control::BUTTON,
+            patterns: Patterns {
+                default_action: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = plan_act(&legacy, &AxAction::Press, None, true).unwrap_err();
+        assert!(err.starts_with("background_focus"), "{err}");
+        // Drive mode still permits LegacyIAccessible default action.
+        assert_eq!(
+            plan_act(&legacy, &AxAction::Press, None, false).unwrap(),
+            UiaAct::DefaultAction
+        );
+
+        // Foreground hijack detection: only triggers when a non-target window lost focus to the target.
+        assert!(foreground_stolen(100, 200, false, true));
+        assert!(!foreground_stolen(100, 100, false, false), "unchanged");
+        assert!(!foreground_stolen(200, 200, true, true), "target already focused");
+        assert!(!foreground_stolen(200, 201, true, true), "target moved within itself");
+        assert!(
+            !foreground_stolen(100, 300, false, false),
+            "user switched to another app"
+        );
+        assert!(!foreground_stolen(0, 200, false, true), "no prior foreground window");
     }
 }

@@ -16,6 +16,7 @@
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
@@ -26,6 +27,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_TYPEMASK, GWL_STYLE, GetDlgCtrlID, GetForegroundWindow, GetParent, GetWindowLongW,
+    SendMessageW, SetForegroundWindow, WM_COMMAND, WM_SETTEXT,
 };
 use windows::core::BSTR;
 
@@ -257,12 +262,58 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        let is_target_hwnd = |h: HWND| {
+            if h.0.is_null() {
+                return false;
+            }
+            let (pid, _) = probe::owner_of(h);
+            pid == target.pid && probe::start_time(pid) == Some(target.start_time)
+        };
+        // Record foreground window before Background UIA execution (#38).
+        // SAFETY: read-only query.
+        let before_fg = if self.background {
+            unsafe { GetForegroundWindow() }
+        } else {
+            HWND::default()
+        };
+        let before_was_target = self.background && is_target_hwnd(before_fg);
+
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
+                UiaAct::Invoke => {
+                    // On classic Win32 push buttons, UIA's InvokePattern sends BM_CLICK
+                    // which calls SetFocus and activates the window. Notifying the
+                    // parent directly with BN_CLICKED invokes the button without
+                    // stealing foreground focus (#38).
+                    let native_push_button = self
+                        .background
+                        .then(|| live.CurrentNativeWindowHandle().ok())
+                        .flatten()
+                        .and_then(|hwnd| {
+                            if hwnd.0.is_null()
+                                || !is_target_hwnd(hwnd)
+                                || !probe::class_name(hwnd).eq_ignore_ascii_case("button")
+                            {
+                                return None;
+                            }
+                            let style = (GetWindowLongW(hwnd, GWL_STYLE) as u32) & (BS_TYPEMASK as u32);
+                            if style > BS_DEFPUSHBUTTON as u32 {
+                                return None;
+                            }
+                            let parent = GetParent(hwnd).ok()?;
+                            let id = GetDlgCtrlID(hwnd);
+                            (id > 0 && is_target_hwnd(parent)).then_some((parent, hwnd, id as usize))
+                        });
+                    if let Some((parent, hwnd, id)) = native_push_button {
+                        let wparam = WPARAM((id & 0xFFFF) | ((BN_CLICKED as usize) << 16));
+                        let _ = SendMessageW(parent, WM_COMMAND, Some(wparam), Some(LPARAM(hwnd.0 as isize)));
+                        Ok(())
+                    } else {
+                        live.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                            .and_then(|p| p.Invoke())
+                    }
+                }
                 UiaAct::Toggle => live
                     .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                     .and_then(|p| p.Toggle()),
@@ -276,12 +327,43 @@ impl Accessibility for WinAx {
                     .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                     .and_then(|p| p.DoDefaultAction()),
                 UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+                UiaAct::SetValue(v) => {
+                    // On classic Win32 Edit controls, UIA's ValuePattern.SetValue calls
+                    // SetFocus and activates the window; WM_SETTEXT sets the value
+                    // without stealing foreground focus (#38).
+                    let native_edit = self
+                        .background
+                        .then(|| live.CurrentNativeWindowHandle().ok())
+                        .flatten()
+                        .filter(|h| {
+                            !h.0.is_null() && is_target_hwnd(*h) && probe::class_name(*h).eq_ignore_ascii_case("edit")
+                        });
+                    if let Some(hwnd) = native_edit {
+                        let wide: Vec<u16> = v.encode_utf16().chain(Some(0)).collect();
+                        let _ = SendMessageW(hwnd, WM_SETTEXT, Some(WPARAM(0)), Some(LPARAM(wide.as_ptr() as isize)));
+                        Ok(())
+                    } else {
+                        live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                            .and_then(|p| p.SetValue(&BSTR::from(v.as_str())))
+                    }
+                }
             }
         }
         .map_err(err("act"))?;
+
+        if self.background {
+            // SAFETY: read-only query + best-effort focus restore if the target hijacked focus.
+            let after_fg = unsafe { GetForegroundWindow() };
+            let after_is_target = is_target_hwnd(after_fg);
+            if uia::foreground_stolen(
+                before_fg.0 as isize,
+                after_fg.0 as isize,
+                before_was_target,
+                after_is_target,
+            ) {
+                let _ = unsafe { SetForegroundWindow(before_fg) };
+            }
+        }
         Ok(act.via())
     }
 }
